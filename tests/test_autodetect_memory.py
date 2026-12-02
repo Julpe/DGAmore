@@ -37,7 +37,12 @@ def fake_system(monkeypatch):
     config.box.niv_full = FIXTURE_PARAMS["niv_full"]
     config.box.niv_dmft = 50  # so niv_cut = min(niw_core + niv_full + 10, niv_dmft) = min(32, 50) = 32
     config.eliashberg.perform_eliashberg = False
-    config.lattice.k_grid = SimpleNamespace(nk_tot=FIXTURE_PARAMS["nk_tot"], nk_irr=FIXTURE_PARAMS["nk_irr"])
+    config.lattice.k_grid = SimpleNamespace(
+        nk_tot=FIXTURE_PARAMS["nk_tot"],
+        nk_irr=FIXTURE_PARAMS["nk_irr"],
+        _auto_group=None,
+        auto_point_group=lambda: None,
+    )
     config.logger = MagicMock()
 
     monkeypatch.setattr(dgamore_main.MPI, "Get_processor_name", lambda: "node0", raising=False)
@@ -502,7 +507,7 @@ def test_a_node_without_rank_0_holds_only_the_remote_share_of_a_single_rank_peak
 def test_each_node_sums_its_own_ranks_momentum_counts_and_every_rank_gets_the_same_budgets(fake_system, monkeypatch):
     """Cyclic nodes sum their ranks' spread counts (1, 2, 1, 2), rank 0's single on its node, on every rank."""
     fake_system(1)
-    config.lattice.k_grid = SimpleNamespace(nk_tot=8, nk_irr=6)
+    config.lattice.k_grid = SimpleNamespace(nk_tot=8, nk_irr=6, _auto_group=None, auto_point_group=lambda: None)
     unit, line = 1024.0**3, 6 * 1024.0**3
 
     def counted(**kw):
@@ -528,7 +533,7 @@ def test_each_node_sums_its_own_ranks_momentum_counts_and_every_rank_gets_the_sa
 def test_ranks_of_equal_momentum_counts_without_column_tasks_get_an_estimate_of_their_own(fake_system, monkeypatch):
     """A rank without self-energy column tasks is estimated apart from ranks with tasks and equal momentum counts."""
     fake_system(1)
-    config.lattice.k_grid = SimpleNamespace(nk_tot=16, nk_irr=8)
+    config.lattice.k_grid = SimpleNamespace(nk_tot=16, nk_irr=8, _auto_group=None, auto_point_group=lambda: None)
     config.box.niw_core, config.box.niv_core = 0, 1  # one column task, the last rank's
     ranks = []
 

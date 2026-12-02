@@ -189,7 +189,7 @@ class BubbleGenerator:
                 g_flat = np.reshape(g_r.mat, (k_grid.nk_tot, nb * nb, -1))
                 rev = BubbleGenerator._reversed_momenta(k_grid.nk)
                 pair_products = BubbleGenerator._pair_products(nb, None if components is None else components[0])
-                sums = np.zeros((len(k_grid.irrk_ind), nb**4, len(wn), len(pieces)), dtype=g_r.mat.dtype)
+                sums = np.zeros((len(k_grid.irrk_ind), nb**4, len(wn)), dtype=g_r.mat.dtype)
                 summed = np.empty((k_grid.nk_tot, len(pair_products)), dtype=g_r.mat.dtype)
             g_r = np.asarray(g_r.mat[..., start:end], order="C")
             g_r_rev = np.asarray(g_r_rev.mat, order="C")
@@ -223,19 +223,20 @@ class BubbleGenerator:
                 if found.any():
                     crossed = np.conj(gchi0_q_mat[..., iw, :n_v][..., found].transpose(0, 3, 4, 1, 2, 5))
                     gchi0_q_mat[..., iw, partners[mine][found] % (2 * n_keep)] = crossed
-                for p, piece in enumerate(pieces):
+                for piece in pieces:
                     BubbleGenerator._sum_column_products(summed, g_flat, rev, start + piece, wn_i, pair_products)
                     rows = sp.fft.ifftn(summed.reshape(*k_grid.nk, -1), axes=(0, 1, 2), overwrite_x=True)
                     rows = rows.reshape(k_grid.nk_tot, -1)[k_grid.irrk_ind]
                     if components is None:
-                        sums[:, :, iw, p] = rows
+                        sums[:, :, iw] += rows
                     else:
-                        sums[:, components[0], iw, p], sums[:, components[1], iw, p] = rows, rows[:, components[2]]
+                        sums[:, components[0], iw] += rows
+                        sums[:, components[1], iw] += rows[:, components[2]]
 
             gchi0_q_mat *= -beta / k_grid.nk_tot
             if pieces:
-                shell_mat = BubbleGenerator._add_pieces(sums, beta, k_grid.nk_tot)
-                shell_mat = shell_mat.reshape(len(k_grid.irrk_ind), nb, nb, nb, nb, len(wn))
+                sums *= -beta / k_grid.nk_tot
+                shell_mat = sums.reshape(len(k_grid.irrk_ind), nb, nb, nb, nb, len(wn))
         gchi0_q_mat = mpi_dist_irrk.scatter(gchi0_q_mat)
 
         bubble = FourPoint(
@@ -418,22 +419,6 @@ class BubbleGenerator:
             out[r0 : r0 + n] = product[:n].reshape(n, -1)[:, pairs]
 
     @staticmethod
-    def _add_pieces(sums: np.ndarray, beta: float, nk_tot: int) -> np.ndarray:
-        r"""
-        Returns the sum of the transformed pieces of summed columns, added in their order and scaled as the bubble.
-
-        :param sums: The transformed pieces on the last axis, ``[..., n_pieces]``.
-        :param beta: Inverse temperature :math:`\beta`.
-        :param nk_tot: Number of momenta of the grid.
-        :return: The scaled sum ``[...]``.
-        """
-        total = sums[..., 0].copy()
-        for p in range(1, sums.shape[-1]):
-            total += sums[..., p]
-        total *= -beta / nk_tot
-        return total
-
-    @staticmethod
     def _add_product(out: np.ndarray, left: np.ndarray, right: np.ndarray, block: np.ndarray) -> None:
         """
         Adds the elementwise product of ``left`` and ``right`` to ``out`` in blocks of the leading momentum axes, each
@@ -546,8 +531,9 @@ class BubbleGenerator:
         :meth:`_summed_pieces`): a piece is one more column of its bosonic frequency, filled with the summed products
         of all its components at once (see :meth:`_sum_column_products`; that buffer of one full-grid column of
         every component is held from a rank's first piece to its first core column), and transformed and exchanged
-        as a column is. The pieces come first in the schedule, so the rounds that hold them hold little else, and each
-        is stored on its own until all have arrived and are added in their order.
+        as a column is. The pieces run first, one pass per piece of every bosonic frequency, so each arrives after the
+        one before it and is added to its frequency's sum at once: a rank stores one sum per bosonic frequency, not
+        every piece.
 
         :param mpi_dist_irrk: MPI distributor over the irreducible BZ q-points (see :class:`MpiDistributor`).
         :param giwk: The momentum-dependent :class:`GreensFunction`.
@@ -603,8 +589,8 @@ class BubbleGenerator:
         # contiguous, columns w-major; one stored bosonic frequency per array with blocks
         width = 2 * n_keep if blocks else len(wn) * 2 * n_keep
         mat_cols = [np.reshape(mat, (my_nq, nb**4, width), copy=False) for mat in mats]
-        # the transformed pieces of every bosonic frequency, each on its own until they are added in their order
-        sums = [np.empty((my_nq, nb**4, n_sum), dtype=g_r_mat.dtype) for _ in wn] if n_sum else []
+        # one sum of the transformed pieces per bosonic frequency
+        sums = [np.zeros((my_nq, nb**4), dtype=g_r_mat.dtype) for _ in wn] if n_sum else []
 
         # chi0_1234(R) = G_14(R) G_32(-R): the flat factor pairs of every transformed component, the orbital swap
         # of the partner, and the column's two factors, orbital-major, gathered once per column
@@ -650,7 +636,8 @@ class BubbleGenerator:
             kept columns, or subtracts them (``subtract_from``)."""
             iw, first = divmod(target.start, vpos)
             if first < n_sum:
-                sums[iw][:, :, first : first + target.stop - target.start] = values
+                # a pass holds one piece per bosonic frequency, so the pieces are added in their order
+                sums[iw] += values[..., 0]
                 return
             kept = iw * 2 * n_keep + first - n_sum
             b = kept // width
@@ -701,15 +688,16 @@ class BubbleGenerator:
                 kept, partners = BubbleGenerator._crossing_columns(wn, n_keep)
                 partner_of = np.full(len(wn) * vpos, -1)
                 partner_of[column(kept)] = np.where(partners >= 0, column(partners), -1)
-            # every piece before the first kept column
-            columns = np.concatenate(((np.arange(len(wn))[:, None] * vpos + np.arange(n_sum)).ravel(), column(kept)))
+            columns = column(kept)
         if release is not None:
             release()
         comp_shape = (nb,) * 4 if components is None else (len(components[0]),)
         group = max(1, ROUND_BUFFER_BYTES // (nk_tot * g_r_mat.itemsize))
-        BubbleGenerator._run_columns(
-            mpi_dist_irrk, k_grid, len(wn), vpos, 1, comp_shape, g_r_mat.dtype, fill, deliver, columns, group
-        )
+        # one pass per piece of every bosonic frequency, then the kept columns
+        for passed in [np.arange(len(wn)) * vpos + p for p in range(n_sum)] + [columns]:
+            BubbleGenerator._run_columns(
+                mpi_dist_irrk, k_grid, len(wn), vpos, 1, comp_shape, g_r_mat.dtype, fill, deliver, passed, group
+            )
         g_r_mat = None
         if g_r_win is not None:
             node_comm.Barrier()
@@ -728,7 +716,8 @@ class BubbleGenerator:
             return bubbles if blocks else bubbles[0]
         shells = []
         while sums:
-            total = BubbleGenerator._add_pieces(sums.pop(0), beta, nk_tot).reshape(my_nq, nb, nb, nb, nb, 1)
+            total = sums.pop(0).reshape(my_nq, nb, nb, nb, nb, 1)
+            total *= -beta / nk_tot
             shells.append(FourPoint(total, SpinChannel.NONE, k_grid.nk, 1, 0, False, True, True).filter_small_values())
         return bubbles, shells
 

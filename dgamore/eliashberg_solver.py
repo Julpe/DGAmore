@@ -2859,6 +2859,25 @@ def _solve_sectors_in_memory(
     return results
 
 
+def combine_pairing_vertices(f_dens_pp: FourPoint, f_magn_pp: FourPoint) -> tuple[FourPoint, FourPoint]:
+    r"""
+    Returns the singlet and triplet pairing vertices of the density and magnetic full ladder vertices in pp notation,
+    :math:`\Gamma_{\mathrm{sing}} = \tfrac{1}{2} F_{\mathrm{d}} - \tfrac{3}{2} F_{\mathrm{m}}` and
+    :math:`\Gamma_{\mathrm{trip}} = \Gamma_{\mathrm{sing}} + 2 F_{\mathrm{m}}`. The singlet vertex is built in the
+    density vertex and the magnetic vertex is freed, so the step holds three vertices at most.
+
+    :param f_dens_pp: The density full ladder vertex :math:`F_{\mathrm{d}}`; overwritten with the singlet vertex.
+    :param f_magn_pp: The magnetic full ladder vertex :math:`F_{\mathrm{m}}`; freed.
+    :return: The pair ``(singlet, triplet)``.
+    """
+    gamma_sing_pp = f_dens_pp.scale(0.5).sub(f_magn_pp.scale(1.5, copy=True), copy=False)
+    gamma_sing_pp.channel = SpinChannel.SING
+    gamma_trip_pp = gamma_sing_pp.add(f_magn_pp.scale(2.0))
+    gamma_trip_pp.channel = SpinChannel.TRIP
+    f_magn_pp.free()
+    return gamma_sing_pp, gamma_trip_pp
+
+
 def solve(
     giwk_dga: GreensFunction | None,
     g_dmft: GreensFunction,
@@ -2975,15 +2994,9 @@ def solve(
     if comm.rank == 0:
         output_files.delete_files(config.output.eliashberg_path, f"{output_files.GIWK_FILE_STEM}.npy")
 
-    gamma_sing_pp = f_dens_pp.scale(0.5).sub(f_magn_pp.scale(1.5, copy=True), copy=False)
-    del f_dens_pp
-    gamma_sing_pp.channel = SpinChannel.SING
-    logger.info("Calculated full ladder-vertex (singlet) in pp notation.")
-
-    gamma_trip_pp = gamma_sing_pp.add(f_magn_pp.scale(2.0))
-    gamma_trip_pp.channel = SpinChannel.TRIP
-    f_magn_pp.free()
-    logger.info("Calculated full ladder-vertex (triplet) in pp notation.")
+    gamma_sing_pp, gamma_trip_pp = combine_pairing_vertices(f_dens_pp, f_magn_pp)
+    del f_dens_pp, f_magn_pp
+    logger.info("Calculated full ladder-vertex (singlet and triplet) in pp notation.")
 
     if config.misc.bare_vertex:
         # Eqs. (4.49)-(4.52) with the bare up-down vertex U as the local full vertex and no pp-reducible diagrams:

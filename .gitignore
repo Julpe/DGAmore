@@ -18,6 +18,7 @@ tests/**/*.hdf5
 .idea/
 .vscode/
 .claude/
+.codex/
 .superpowers/
 
 # other

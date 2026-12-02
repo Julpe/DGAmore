@@ -456,6 +456,30 @@ def test_bubble_with_a_core_box_transforms_one_column_per_piece_and_no_outer_col
     assert sum(int(np.prod(shape[3:])) for shape in shapes) == (niw + 1) * (2 * niv_core + len(pieces)) * nb**4
 
 
+@pytest.mark.parametrize("serial", [True, False])
+def test_bubble_with_a_core_box_peaks_the_same_however_many_pieces_it_sums(serial, monkeypatch):
+    """Every transformed piece of outer columns is added to its frequency's sum as it comes, so the peak does not
+    grow with the number of pieces."""
+    nk, nb, niv, niv_core, niw = (32, 32, 1), 2, 40, 2, 2
+    config.lattice.nk = nk
+    rng = np.random.default_rng(4)
+    shape = (*nk, nb, nb, 2 * (niv + niw + 2))
+    mat = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    q_grid = bz.KGrid(nk, bz.two_dimensional_square_symmetries())
+    dist = MpiDistributor.create_distributor(ntasks=q_grid.nk_irr, comm=create_comm_mock())
+    build = BubbleGenerator._create_generalized_chi0_q_fft_distributed
+    if serial:
+        build = BubbleGenerator.create_generalized_chi0_q_fft
+    peaks = []
+    # 10 pieces per bosonic frequency, then 76: at least as many as the kept columns, so the rounds stay the same
+    for summed_columns in (8, 1):
+        monkeypatch.setattr(bubble_gen, "SUMMED_COLUMNS", summed_columns)
+        g = GreensFunction(mat.copy(), nk=nk)
+        peaks.append(traced_peak(lambda: build(dist, g, niw, niv, q_grid, 2.5, blocks=True, niv_core=niv_core))[1])
+    pieces = np.dtype(n_point_base.DTYPE).itemsize * q_grid.nk_irr * nb**4 * (niw + 1) * (76 - 10)
+    assert abs(peaks[1] - peaks[0]) < pieces / 10
+
+
 def test_sum_column_products_adds_the_products_of_the_columns_over_both_runs_of_frequencies():
     """The stacked product of a block of momenta gives the columns' elementwise products summed over the columns."""
     rng, nk, nb, n_v = np.random.default_rng(45), (3, 2, 2), 2, 9
