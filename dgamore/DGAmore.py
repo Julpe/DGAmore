@@ -773,6 +773,8 @@ def autodetect_memory_settings(comm: MPI.Comm) -> memory_estimator.ChunkBudgets:
             groups.setdefault(counts(rank), [rank, 0])[1] += 1
         node_groups.append((list(groups.values()), 0 in ranks, avail * NODE_MEMORY_FRACTION))
 
+    # the momentum maps of the point group, which every rank builds in the self-energy step anyway
+    point_group = config.lattice.k_grid.auto_point_group()
     niv_pp = min(config.box.niw_core // 2, config.box.niv_core // 2)
     # Must mirror the giwk_full window the SDE section starts from in nonlocal_sde.calculate_self_energy_q.
     niv_cut = min(config.box.niw_core + config.box.niv_full + 10, config.box.niv_dmft)
@@ -807,6 +809,8 @@ def autodetect_memory_settings(comm: MPI.Comm) -> memory_estimator.ChunkBudgets:
         warm_start=bool(config.self_consistency.previous_sc_path),
         previous_proposal=config.self_consistency.max_iter > 1,
         with_jacobian_tracker=config.stabilization.use_jacobian_stabilization,
+        n_symmetries=len(config.lattice.k_grid._auto_group or ()),
+        n_point_operations=0 if point_group is None else len(point_group[0]),
     )
     # the estimates of this call, keyed by the counts, the budgets and the exact-Jacobian flag, which can be disabled
     estimates: dict = {}

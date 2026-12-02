@@ -2,16 +2,21 @@
 # SPDX-License-Identifier: MIT
 """Unit tests for the pure peak-memory estimator (no MPI, no psutil)."""
 
+import pickle
+import tracemalloc
 import types
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
+import dgamore.brillouin_zone as brillouin_zone
 import dgamore.bubble_gen as bubble_gen
 import dgamore.config as config
+import dgamore.eliashberg_solver as eliashberg_solver
 import dgamore.memory_estimator as memory_estimator
 import dgamore.sde_kernels as sde_kernels
+import dgamore.symmetry_reduction as symmetry_reduction
 from dgamore.four_point import FourPoint
 from dgamore.interaction import LocalInteraction
 from dgamore.jacobian_stabilization import TRACKER_PAIRS
@@ -95,7 +100,15 @@ def _peaks(**overrides):
 def _rank_base(params):
     """Every rank's share of every baseline: its measured footprint and the inputs it holds a copy of."""
     no = params.get("n_orbitals") or params["n_bands"]
-    inputs = memory_estimator.rank_input_bytes(params["nk_tot"], params["nk_irr"], params["n_bands"], no)
+    inputs = memory_estimator.rank_input_bytes(
+        params["nk_tot"],
+        params["nk_irr"],
+        params["n_bands"],
+        no,
+        params.get("n_symmetries", 0),
+        params["with_eliashberg"],
+        params.get("n_point_operations", 0),
+    )
     return RANK_BASELINE_BYTES + inputs
 
 
@@ -156,7 +169,8 @@ def test_every_branch_has_positive_baseline_and_off_transient():
     shared = ("chi0q", "chiq_aux", "sde", "chi0q_core", "fq", "sigma_loop", "mu_update", "energies")
     for key, bp in peaks.items():
         assert isinstance(bp, BranchPeak)
-        base = _rank_base(BASE)  # every rank's footprint sits in every baseline, the interaction in rank 0's slots
+        # every rank's footprint sits in every baseline, the interaction in rank 0's slots
+        base = _rank_base({**BASE, "with_eliashberg": True})
         assert bp.baseline > base if key in shared else bp.baseline == base
         assert bp.off_distributed + bp.off_single > 0
 
@@ -167,6 +181,59 @@ def test_every_baseline_counts_the_inputs_every_rank_holds_a_copy_of():
     assert memory_estimator.rank_input_bytes(100**3, 130_513, 4, 4) == pytest.approx(0.806e9, rel=0.01)
     inputs = memory_estimator.rank_input_bytes(BASE["nk_tot"], BASE["nk_irr"], BASE["n_bands"], BASE["n_bands"])
     assert all(bp.baseline >= RANK_BASELINE_BYTES + inputs for bp in _peaks(with_eliashberg=True).values())
+
+
+def test_every_baseline_counts_the_symmetry_maps_and_the_eliashberg_stars_of_the_inputs():
+    """Every baseline holds the inputs of an auto grid with its point group and the Eliashberg stars."""
+    params = {**BASE, "with_eliashberg": True, "n_symmetries": 8, "n_point_operations": 8}
+    assert all(bp.baseline >= _rank_base(params) for bp in estimate_peaks(**params).values())
+
+
+def _cubic_hk(n_orbitals: int, n: int) -> np.ndarray:
+    """A cubic dispersion of one s band or three t2g bands with real interorbital hopping, on an n^3 grid."""
+    k = np.meshgrid(*[2 * np.pi * np.arange(n) / n] * 3, indexing="ij")
+    c, s = np.cos(k), np.sin(k)
+    if n_orbitals == 1:
+        return (-2.0 * c.sum(axis=0))[..., None, None].astype(complex)
+    hk = np.zeros((n,) * 3 + (3, 3), dtype=complex)
+    # the orbital of the plane (a, b) hops in it and weakly along the third axis, and couples the other two orbitals
+    for orbital, (a, b, z) in enumerate(((0, 1, 2), (0, 2, 1), (1, 2, 0))):
+        hk[..., orbital, orbital] = -2.0 * (c[a] + c[b]) - 0.4 * c[z]
+        p, q = [o for o in range(3) if o != orbital]
+        hk[..., p, q] = hk[..., q, p] = -0.1 * s[a] * s[b]
+    return hk
+
+
+@pytest.mark.parametrize("with_eliashberg", [False, True])
+@pytest.mark.parametrize("n_orbitals", [1, 3])
+def test_the_symmetry_inputs_match_what_a_rank_holds_of_a_broadcast_auto_grid(n_orbitals, with_eliashberg):
+    """A rank's group keys, point-group maps, grid-action cache and stars of a broadcast grid are its estimate."""
+    grid = brillouin_zone.KGrid(nk=(12, 12, 12), symmetries=[brillouin_zone.KnownSymmetries.AUTO])
+    grid.specify_auto_symmetries(_cubic_hk(n_orbitals, 12))
+    # a rank other than 0 unpickles the broadcast grid beside empty module caches
+    received = pickle.loads(pickle.dumps(grid))
+    symmetry_reduction._clear_grid_action_cache()
+    eliashberg_solver._wedge_orbits.cache_clear()
+    tracemalloc.start()
+    try:
+        entry = tracemalloc.get_traced_memory()[0]
+        point_group = received.auto_point_group()
+        received.auto_point_group(real_space=True)
+        if with_eliashberg:
+            eliashberg_solver.wedge_window_points(received)
+            eliashberg_solver.block_size(received)
+        held = tracemalloc.get_traced_memory()[0] - entry
+        tracer = tracemalloc.take_snapshot().filter_traces([tracemalloc.Filter(True, "*/coverage/*")])
+    finally:
+        tracemalloc.stop()
+    held -= sum(trace.size for trace in tracer.traces)
+    keys = sum(len(element._key[0]) for element in received._auto_group)
+    n_operations = 0 if point_group is None else len(point_group[0])
+    assert (n_orbitals == 1) == (n_operations == 0)
+    nk, inputs = grid.nk_tot, memory_estimator.rank_input_bytes
+    plain = inputs(nk, grid.nk_irr, n_orbitals, n_orbitals)
+    expected = inputs(nk, grid.nk_irr, n_orbitals, n_orbitals, len(received._auto_group), with_eliashberg, n_operations)
+    assert keys + held == pytest.approx(expected - plain, rel=0.05)
 
 
 def test_uncorrelated_orbitals_add_only_the_dispersion_to_the_inputs_every_rank_holds():
@@ -279,7 +346,9 @@ def test_giwk_shareable_is_every_array_of_each_sde_section_baseline():
     """The loop Sigma is node-shared like the Green's functions, so only the per-rank footprint stays unshared."""
     peaks = _peaks(with_eliashberg=True)
     for key in ("chi0q", "chiq_aux", "sde"):
-        assert peaks[key].giwk_shareable == pytest.approx(peaks[key].baseline - _rank_base(BASE))
+        assert peaks[key].giwk_shareable == pytest.approx(
+            peaks[key].baseline - _rank_base({**BASE, "with_eliashberg": True})
+        )
 
 
 def test_mixing_history_sits_in_the_rows_of_every_rank_in_every_proposal_branch():
@@ -311,7 +380,7 @@ def test_interpolation_reserves_the_mini_pole_modules_after_the_loop(spectrum):
     plain, interpolating = _peaks(**params), _peaks(**params, niv_interp=40)
     after_loop = {"chi0q_core", "fq", "lanczos"} | ({"occupation"} if spectrum else set())
     assert after_loop <= plain.keys() and interpolating.keys() - plain.keys() == {"sigma_interp"}
-    assert interpolating["sigma_interp"].baseline == _rank_base(BASE) + MINI_POLE_IMPORT_BYTES
+    assert interpolating["sigma_interp"].baseline == _rank_base({**BASE, **params}) + MINI_POLE_IMPORT_BYTES
     for key, bp in plain.items():
         added = MINI_POLE_IMPORT_BYTES if key in after_loop else 0
         assert interpolating[key] == replace(bp, baseline=bp.baseline + added), key
@@ -324,7 +393,7 @@ def test_eliashberg_branches_share_only_the_local_vertex_of_the_pairing_vertex_b
     local_vertex = SCALE * BASE["n_bands"] ** 4 * (BASE["niw_core"] + 1) * (2 * BASE["niv_core"]) ** 2
     for key, shared in (("fq", local_vertex), ("lanczos", 0.0)):
         assert peaks[key].giwk_shareable == pytest.approx(shared)
-        assert peaks[key].baseline == pytest.approx(_rank_base(BASE) + shared)
+        assert peaks[key].baseline == pytest.approx(_rank_base({**BASE, "with_eliashberg": True}) + shared)
         assert peaks[key].off_single >= giwk_dga
         assert peaks[key].on_single >= giwk_dga
 
@@ -346,22 +415,25 @@ def _chiq_aux_transient():
 
 
 def _fq_branch(budget, streaming=False):
-    """The TINY fq branch: accumulator, loaded and group-copied bubbles, 3 windows + 6 one-fermion + 4 (9) slices."""
+    """The TINY fq branch: the magnetic build beside the density vertex, or the combination's three vertices."""
     nb, wp, vc, vpp = TINY["n_bands"], TINY["niw_core"] + 1, 2 * TINY["niv_core"], 2 * TINY["niv_pp"]
     qi = -(-TINY["nk_irr"] // TINY["n_ranks"])
     nv, nw = (vc, wp) if streaming else (vpp, vpp)
     window_slice = DTYPE_BYTES * nb**4 * nv * nv
     chunk = min(max(budget, window_slice), qi * nw * window_slice)
     group = max(1, chunk // (nw * window_slice))
-    # the inverse bubble on the core box, the three-leg vertex on the pp box unless the full vertex is streamed
-    residents = SCALE * (qi * nb**4 * vpp * vpp + (qi + group) * nb**4 * wp * (vc + (vc if streaming else vpp)))
+    # the inverse bubble on the core box, the three-leg vertex on the pp box unless the full vertex is streamed, the
+    # vertex middle
+    pp_vertex = SCALE * qi * nb**4 * vpp * vpp
+    residents = 2 * pp_vertex + SCALE * (qi + group) * nb**4 * wp * (vc + (vc if streaming else vpp) + 1)
     slices = (9 if streaming else 4) * DTYPE_BYTES * nb**4 * vc * vc
-    return residents + OVERHEAD_FACTOR * (3 * chunk + 6 * (chunk * vc // nv**2) + slices), window_slice, qi * nw
+    build = residents + OVERHEAD_FACTOR * (3 * chunk + 6 * (chunk * vc // nv**2) + slices)
+    return max(build, 3 * pp_vertex), window_slice, qi * nw
 
 
 @pytest.mark.parametrize("n_ranks", [1, 4])
 def test_chiq_aux_block_is_the_largest_kernel_section_stage(n_ranks):
-    """The chiq_aux transient is the largest of the box parts, the attachment, the aux-sum solve and the groups."""
+    """The chiq_aux transient, with the bubble sums and the latest susceptibilities, is the largest kernel stage."""
     params = {**TINY, "n_ranks": n_ranks, "niv_full": 40, "nk_irr": 2000, "nk_tot": 8000}
     nb, wp, vc = TINY["n_bands"], TINY["niw_core"] + 1, 2 * TINY["niv_core"]
     qi = -(-params["nk_irr"] // n_ranks)
@@ -369,11 +441,14 @@ def test_chiq_aux_block_is_the_largest_kernel_section_stage(n_ranks):
     # several ranks consume the bubble one bosonic frequency at a time, one rank holds it whole
     parts = 2 * core if n_ranks == 1 else 2 * qi * nb**4 * vc
     for niv_full, held in ((40, vc + 1), (TINY["niv_core"], vc)):  # the core box with its outer sum, the full box
-        expected = max(
-            SCALE * (qi * nb**4 * wp * held + parts),
-            SCALE * 4 * core,
-            SCALE * 4 * core + OVERHEAD_FACTOR * _chiq_aux_transient(),
-            SCALE * (3 * core + KERNEL_GROUP_TRANSIENT * group),
+        expected = (
+            max(
+                SCALE * (qi * nb**4 * wp * held + parts),
+                SCALE * 4 * core,
+                SCALE * 4 * core + OVERHEAD_FACTOR * _chiq_aux_transient(),
+                SCALE * (3 * core + KERNEL_GROUP_TRANSIENT * group),
+            )
+            + SCALE * 4 * qi * nb**4 * wp
         )
         bp = estimate_peaks(**{**params, "niv_full": niv_full})["chiq_aux"]
         assert bp.off_distributed == pytest.approx(expected) and bp.on_distributed == bp.off_distributed
@@ -424,7 +499,7 @@ def test_chi0q_fast_single_counts_buffer_ifftn_transient_and_g_copies():
     nb, wp, vc = TINY["n_bands"], TINY["niw_core"] + 1, 2 * TINY["niv_core"]
     for niv_full in (TINY["niv_full"], TINY["niv_core"]):  # a shell, whose columns are summed, and none
         params, vf = {**TINY, "n_ranks": 1, "niv_full": niv_full}, 2 * niv_full
-        stored, buffered = (vc + 2, vc + 1) if niv_full > TINY["niv_core"] else (vf, vf)
+        stored = buffered = vc + 1 if niv_full > TINY["niv_core"] else vf
         bubble_irr = TINY["nk_irr"] * nb**4 * wp * stored
         fft_buffers = (1 + CHI0Q_IFFTN_TRANSIENT_FACTOR) * TINY["nk_tot"] * nb**4 * buffered
         gf_copies = 2 * TINY["nk_tot"] * nb**2 * (2 * (niv_full + TINY["niw_core"]))
@@ -439,20 +514,18 @@ def test_chi0q_distributed_is_the_result_slice_and_the_column_work_of_the_rank()
     qi = -(-TINY["nk_irr"] // TINY["n_ranks"])
     for niv_full in (TINY["niv_full"], TINY["niv_core"]):  # a shell, whose columns are summed, and none
         summed = niv_full > TINY["niv_core"]
-        stored = vc + 2 if summed else 2 * niv_full
+        stored = vc + 1 if summed else 2 * niv_full
         n_cols = -(-wp * stored // TINY["n_ranks"])
         column = memory_estimator.bubble_column_bytes(TINY["nk_tot"], TINY["nk_irr"], nb, n_cols, qi, summed)
         peak = estimate_peaks(**{**TINY, "niv_full": niv_full})["chi0q"].off_distributed
         assert peak == pytest.approx(SCALE * qi * nb**4 * wp * stored + column)
 
 
-def test_bubble_stored_columns_are_the_core_columns_with_the_pieces_and_the_sum_of_the_outer_ones():
-    """With a shell the bubble holds its core columns, one column per piece of outer columns and their sum."""
-    assert memory_estimator.BUBBLE_SUMMED_COLUMNS == bubble_gen.SUMMED_COLUMNS
+def test_bubble_stored_columns_are_the_core_columns_and_the_sum_of_the_outer_ones():
+    """With a shell the bubble holds its core columns and the sum of the outer ones, no piece of them."""
     assert memory_estimator.bubble_stored_columns(40, 40) == 80
     for niv_core, niv_full in ((40, 140), (5, 6), (2, 18)):
-        pieces = len(bubble_gen.BubbleGenerator._summed_pieces(niv_full, niv_core))
-        assert memory_estimator.bubble_stored_columns(niv_core, niv_full) == 2 * niv_core + pieces + 1
+        assert memory_estimator.bubble_stored_columns(niv_core, niv_full) == 2 * niv_core + 1
     work = [memory_estimator.bubble_column_bytes(1000, 100, 2, 3, 4, summed) for summed in (False, True)]
     assert work[1] - work[0] == DTYPE_BYTES * 1000 * 2**4 + 3 * 2**20
 
@@ -697,15 +770,20 @@ def test_occupation_branch_adds_the_dmft_lattice_green_function_on_rank0_only_wi
 
 def test_occupation_branch_holds_the_warm_start_on_rank0_and_its_mu_search_on_every_rank():
     """On a warm start rank 0 extends the whole-grid starting iterate onto the DMFT box next to its niv_cut copy and
-    the occupation chunks, and every rank searches mu on its momenta."""
+    the occupation chunks, and every rank searches mu on its rows of the start, then extends them onto the DMFT box."""
     nb, nk, box = TINY["n_bands"], TINY["nk_tot"], 2 * TINY["niv_dmft"]
     peaks = estimate_peaks(**TINY, warm_start=True)
     warm = peaks["occupation"]
     occupation = memory_estimator._green_function_transients(nk, nb, box)[1]
     sigma_full = nk * nb**2 * 2 * TINY["niv_cut"]
     assert warm.off_single == pytest.approx(SCALE * (nk * nb**2 * box + sigma_full) + occupation + _v_single(TINY))
-    assert warm.off_distributed >= peaks["mu_update"].off_distributed
     assert estimate_peaks(**TINY)["occupation"].off_single == _v_single(TINY)
+    # every rank's rows of the start on the niv_cut box, then extended onto the DMFT box
+    share_k = -(-nk // TINY["n_ranks"])
+    cut, extended = SCALE * share_k * nb**2 * 2 * TINY["niv_cut"], SCALE * share_k * nb**2 * box
+    sums = OVERHEAD_FACTOR * memory_estimator._green_function_transients(share_k, nb, box)[1]
+    mu_search = cut + peaks["mu_update"].off_distributed
+    assert warm.off_distributed == pytest.approx(max(mu_search, extended + max(cut, sums)))
 
 
 def test_sigma_loop_holds_the_iterate_windows_per_node_and_the_mixing_of_every_ranks_rows():

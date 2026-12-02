@@ -107,9 +107,6 @@ EXACT_VRG_RECOMPUTE_COST: float = 0.02
 BUBBLE_ROUND_BYTES: int = 4 * 1024**2
 # Bytes of received one-column blocks the distributed bubble hands to one deliver call (bubble_gen.DELIVER_BATCH_BYTES)
 BUBBLE_DELIVER_BYTES: int = 2 * 1024**2
-# Columns outside the core box whose real-space products the bubble sums before one transform
-# (bubble_gen.SUMMED_COLUMNS)
-BUBBLE_SUMMED_COLUMNS: int = 32
 
 # Momentum groups of a channel's three-leg vertex and kernel (bits do not depend on it) and one group's blocks alive
 # beside the stage's residents: the in-place vertex's copies (measured 2.0 to 3.6), the kernel's products (3.2 to 3.6).
@@ -466,8 +463,8 @@ def column_sde_stream_bytes(
 def bubble_stored_columns(niv_core: int, niv_full: int) -> int:
     r"""
     Returns the fermionic columns per bosonic frequency the loop's bubble holds while it is built: every column of
-    the full box without a shell; with one the core columns, the transformed pieces of the outer ones (see
-    :meth:`~dgamore.bubble_gen.BubbleGenerator._summed_pieces`) and their sum.
+    the full box without a shell; with one the core columns and the sum of the outer ones, which adds each transformed
+    piece of them (see :meth:`~dgamore.bubble_gen.BubbleGenerator._summed_pieces`) as it arrives.
 
     :param niv_core: Number of positive fermionic core frequencies.
     :param niv_full: Number of positive fermionic full-region frequencies.
@@ -475,7 +472,7 @@ def bubble_stored_columns(niv_core: int, niv_full: int) -> int:
     """
     if niv_full <= niv_core:
         return 2 * niv_full
-    return 2 * niv_core + _ceil_div(2 * (niv_full - niv_core), BUBBLE_SUMMED_COLUMNS) + 1
+    return 2 * niv_core + 1
 
 
 def bubble_column_bytes(nk_tot: int, nk_irr: int, n_bands: int, n_cols: int, n_q: int, summed: bool = False) -> int:
@@ -711,20 +708,41 @@ def rank_counts(nk_irr: int, nk_tot: int, n_ranks: int, rank: int) -> tuple[int,
     return rank_tasks(nk_irr, n_ranks, rank, spread=True), rank_tasks(nk_tot, n_ranks, rank)
 
 
-def rank_input_bytes(nk_tot: int, nk_irr: int, n_bands: int, n_orbitals: int) -> int:
+def rank_input_bytes(
+    nk_tot: int,
+    nk_irr: int,
+    n_bands: int,
+    n_orbitals: int,
+    n_symmetries: int = 0,
+    with_eliashberg: bool = False,
+    n_point_operations: int = 0,
+) -> int:
     r"""
     Returns the bytes of the inputs every rank holds a private copy of for the whole run: from the broadcast
     configuration the dispersion :math:`\varepsilon_{12}(\mathbf{k})` ``[nk, no, no]`` and the auto-symmetry rotations
     of the correlated orbitals ``[nk, nb, nb]`` (both complex128) with the int64 momentum maps, and the complex128
-    k-resolved occupation of the correlated orbitals ``occ_k`` ``[nk, nb, nb]``.
+    k-resolved occupation of the correlated orbitals ``occ_k`` ``[nk, nb, nb]``. An auto-discovered symmetry group
+    adds the int64 grid action of every element ``[n_symmetries, nk]``, the momentum and real-space maps of its point
+    group ``[n_point_operations, nk]`` where :meth:`~dgamore.brillouin_zone.KGrid.auto_point_group` builds them, and
+    the module cache of the grid actions (:mod:`dgamore.symmetry_reduction`): the identity's own copy, every element's
+    with the Eliashberg step. With the Eliashberg step every rank also caches the stars of the grid from the startup
+    check on (:func:`~dgamore.eliashberg_solver.wedge_window_points`): their int64 order and, on an auto grid, the
+    complex128 orbital rotation of every grid index ``[nk, nb, nb]``.
 
     :param nk_tot: Total number of momentum points (full BZ).
     :param nk_irr: Number of momentum points in the irreducible BZ.
     :param n_bands: Number of bands :math:`B`.
     :param n_orbitals: Number of orbitals of the dispersion, the bands included.
+    :param n_symmetries: Number of elements of the auto-discovered symmetry group, 0 without one.
+    :param with_eliashberg: Whether the Eliashberg step runs.
+    :param n_point_operations: Number of maps of each of the point group's actions, 0 where
+        :meth:`~dgamore.brillouin_zone.KGrid.auto_point_group` returns None.
     :return: The bytes.
     """
-    return 16 * nk_tot * (n_orbitals**2 + 2 * n_bands**2) + 33 * nk_tot + 40 * nk_irr
+    inputs = 16 * nk_tot * (n_orbitals**2 + 2 * n_bands**2) + 33 * nk_tot + 40 * nk_irr
+    stars = (8 + (16 * n_bands**2 if n_symmetries else 0)) * nk_tot if with_eliashberg else 0
+    cached = n_symmetries if with_eliashberg else min(n_symmetries, 1)
+    return inputs + 8 * nk_tot * (n_symmetries + cached + 2 * n_point_operations) + stars
 
 
 def interaction_bytes(n_bands: int, nk_tot: int, overhead: float = OVERHEAD_FACTOR) -> float:
@@ -1015,6 +1033,8 @@ def estimate_peaks(
     chunk_budgets: ChunkBudgets = ChunkBudgets(),
     n_orbitals: int | None = None,
     bare_vertex: bool = False,
+    n_symmetries: int = 0,
+    n_point_operations: int = 0,
 ) -> dict[str, BranchPeak]:
     r"""
     Estimates the per-rank peak host-memory (in bytes) of the fast and lean code path of each memory-sensitive
@@ -1046,19 +1066,23 @@ def estimate_peaks(
     Eliashberg branches run after the self-consistency loop with ``sigma_dga`` freed and ``giwk_dga`` on rank 0 only,
     so their baseline is the
     per-rank footprint, plus for ``fq`` the node-shared local vertex the Bethe-Salpeter slices are built from (its
-    ``giwk_shareable``, absent with ``bare_vertex``); the surviving copy is counted in their single-rank slots. The
-    ``sigma_loop`` branch is the loop's step from the proposal to the next iterate: every node holds the windows of the
-    previous and of the next iterate, the core rows of the proposal and its shell offset, every rank the history of
-    its rows and the linear-mixing copies or the accelerated step's copies on them, rank 0 all of these over every
-    row with the tracker. The ``mu_update`` branch is the chemical-potential update after it: every rank holds two
-    complex128 Green's-function arrays on its share of the full-BZ momenta, next to the history and the node's window
-    of the iterate. The ``energies`` branch
+    ``giwk_shareable``, absent with ``bare_vertex``); the surviving copy is counted in their single-rank slots. Every
+    rank of ``fq`` holds the finished density pp vertex beside the magnetic build, or the three pp vertices of their
+    singlet and triplet combination (see :func:`~dgamore.eliashberg_solver.combine_pairing_vertices`). Every stage of
+    ``chiq_aux`` sits beside the bubble's two frequency sums and the loop's latest physical susceptibility of each
+    channel. The ``sigma_loop`` branch is the loop's step from the proposal to the next iterate: every node holds the
+    windows of the previous and of the next iterate, the core rows of the proposal and its shell offset, every rank
+    the history of its rows and the linear-mixing copies or the accelerated step's copies on them, rank 0 all of
+    these over every row with the tracker. The ``mu_update`` branch is the chemical-potential update after it: every
+    rank holds two complex128 Green's-function arrays on its share of the full-BZ momenta, next to the history and the
+    node's window of the iterate. The ``energies`` branch
     is the occupation and energy step after it: every rank holds its share's self-energy and Green's function on the
     DMFT box and the largest of the Dyson, occupation and energy-tail transients of :mod:`dgamore.greens_function`
     (bounded by its chunk sizes), next to the same residents and rank 0's whole-grid moment-fit window. The
     ``occupation`` branch is the start of the
     non-local routine: every rank's fresh-start occupation on its share of the DMFT box (on a warm start its mu
-    search), with ``do_spectrum_dmft`` rank 0's DMFT lattice Green's function of the whole grid on that box (built
+    search on its rows of the start on the ``niv_cut`` box, then the occupation of those rows extended onto the DMFT
+    box), with ``do_spectrum_dmft`` rank 0's DMFT lattice Green's function of the whole grid on that box (built
     there, and reloaded with its core-box cut after the loop next to ``giwk_dga`` and ``sigma_dga``), and on a warm
     start rank 0's starting iterate extended onto it. The ``sigma_interp``
     branch, present when ``niv_interp`` is set, is the final re-gridding: rank 0 interpolates the irreducible
@@ -1137,6 +1161,10 @@ def estimate_peaks(
     :param bare_vertex: Whether a bare-vertex mode runs (``config.misc.bare_vertex``), whose pairing-vertex chunks
         are the RPA vertex of the physical susceptibility: ``"fq"`` then holds no local vertex, one-fermion inputs or
         Bethe-Salpeter slices.
+    :param n_symmetries: Number of elements of the auto-discovered symmetry group, 0 without one (see
+        :func:`rank_input_bytes`).
+    :param n_point_operations: Number of maps of each of the point group's actions, 0 without them (see
+        :func:`rank_input_bytes`).
     :return: A dict mapping each branch key to its :class:`BranchPeak`.
     """
     nb = n_bands
@@ -1168,7 +1196,10 @@ def estimate_peaks(
     giwk_dga_single = scale * sigma_full  # the single surviving giwk_dga copy
     # interpreter, libraries, buffers and the replicated inputs of every rank (rank 0's full-grid interaction joins
     # the single slots below)
-    rank_base = overhead * (RANK_BASELINE_BYTES + rank_input_bytes(nk_tot, nk_irr, nb, n_orb))
+    rank_base = overhead * (
+        RANK_BASELINE_BYTES
+        + rank_input_bytes(nk_tot, nk_irr, nb, n_orb, n_symmetries, with_eliashberg, n_point_operations)
+    )
     # the MiniPole fallback's modules, which the interpolation may load on every rank for the rest of the run
     mini_pole = overhead * MINI_POLE_IMPORT_BYTES if niv_interp else 0.0
     # the accelerated-mixing history of core-box (iterate, proposal) pairs and the previous proposal's positive core
@@ -1196,7 +1227,7 @@ def estimate_peaks(
     # Single-path FFT bubble (verify-only): multi-rank splits (w, v) columns across ranks (R-space G node-shared);
     # single-rank builds the whole irr-BZ bubble plus the full-grid multiply buffer per iw (in-place scipy ifftn).
     # With a shell the columns outside the core box are summed in real space: the bubble holds the core columns with
-    # the pieces and the sum of the outer ones, and the kernel section the core columns with that sum.
+    # the sum of the outer ones, and so does the kernel section.
     gf_window_bubble = 2 * (niv_full + niw_core)
     summed = niv_full > niv_core
     v_bubble = bubble_stored_columns(niv_core, niv_full)
@@ -1248,6 +1279,8 @@ def estimate_peaks(
         scale * 4 * core_block + overhead * _chiq_aux_transient(nb * nb * vc, nb),
         scale * (3 * core_block + KERNEL_GROUP_TRANSIENT * group_block),
     )
+    # beside every stage: the bubble's two frequency sums and the loop's latest physical susceptibility of each channel
+    chiq_aux_distributed += scale * 4 * _bubble_block(qi, nb, wp, 1)
     # One node-shared local vertex resident: f_dc_loc is niv_full x niv_core (summed index on the full box), the
     # surviving one a core-box square.
     local_vertex_shared = scale * max(_two_fermion_block(1, nb, wp, vf, vc), _two_fermion_block(1, nb, wp, vc))
@@ -1307,9 +1340,9 @@ def estimate_peaks(
     )
 
     if with_eliashberg:
-        # Slice-direct pairing-vertex build: pp accumulator, two loaded one-fermion inputs (the three-leg vertex stored
-        # on the pp box for the band) and their momentum-group copies, chunk transient at the driver-sized budget; the
-        # band's window is the pp box, a streamed one the core.
+        # Slice-direct pairing-vertex build: pp accumulator, the loaded inputs (the three-leg vertex stored on the pp
+        # box for the band) and their momentum-group copies, chunk transient at the driver-sized budget; the band's
+        # window is the pp box, a streamed one the core.
         one_slice = DTYPE_BYTES * _two_fermion_block(1, nb, 1, vc)
         fq_nv, fq_nw = (vc, wp) if save_fq else (vpp, vpp)
         window_slice = DTYPE_BYTES * _two_fermion_block(1, nb, 1, fq_nv)
@@ -1326,13 +1359,19 @@ def estimate_peaks(
             )
             local_vertex_fq = 0.0
         else:
+            # the inverse bubble, the three-leg vertex and the vertex middle, each with its momentum-group copy
             fq_distributed = scale * (
                 _two_fermion_block(qi, nb, 1, vpp)
                 + _bubble_block(qi + q_group, nb, wp, vc)
                 + _bubble_block(qi + q_group, nb, wp, vc if save_fq else vpp)
+                + _bubble_block(qi + q_group, nb, wp, 1)
             ) + overhead * _fq_transient(fq_chunk, fq_chunk * vc // fq_nv**2, one_slice, save_fq)
             # the local vertex the slices are built from, node-shared (counted once per node)
             local_vertex_fq = scale * _two_fermion_block(1, nb, wp, vc)
+        # the magnetic vertex is built beside the finished density one, and the singlet and triplet vertices are
+        # combined from both with one copy (see eliashberg_solver.combine_pairing_vertices)
+        pp_vertex = scale * _two_fermion_block(qi, nb, 1, vpp)
+        fq_distributed = max(fq_distributed + pp_vertex, 3 * pp_vertex)
         peaks["fq"] = BranchPeak(
             baseline=rank_base + local_vertex_fq + mini_pole,
             giwk_shareable=local_vertex_fq,
@@ -1451,13 +1490,19 @@ def estimate_peaks(
     )
 
     # Start of the non-local routine (verify-only): every rank's fresh-start occupation on its momenta of the DMFT box,
-    # on a warm start its mu search on its momenta of the niv_cut box instead; on rank 0 with do_spectrum_dmft the
-    # DMFT lattice Green's function of the whole grid on the DMFT box with its Dyson transient, and on a warm start
-    # the starting iterate extended onto the DMFT box on the whole grid next to its niv_cut copy and the occupation.
+    # on a warm start its mu search on its rows of the start on the niv_cut box, then the occupation of those rows
+    # extended onto the DMFT box; on rank 0 with do_spectrum_dmft the DMFT lattice Green's function of the whole grid
+    # on the DMFT box with its Dyson transient, and on a warm start the starting iterate extended onto the DMFT box on
+    # the whole grid next to its niv_cut copy and the occupation.
     whole_box = _giwk_rspace(nk_tot, nb, dmft_box)
     occupation_distributed = overhead * _green_function_transients(share_k, n_orb, dmft_box)[1]
     if warm_start:
-        occupation_distributed = max(occupation_distributed, mu_update_distributed)
+        # the cut rows live until their extension is built
+        cut_rows = scale * _giwk_rspace(share_k, nb, 2 * niv_cut)
+        extended_rows = scale * _giwk_rspace(share_k, nb, dmft_box)
+        occupation_distributed = max(
+            cut_rows + mu_update_distributed, extended_rows + max(cut_rows, occupation_distributed)
+        )
     # with do_spectrum_dmft rank 0 also reloads that Green's function after the loop, cut to the core box, next to
     # giwk_dga and sigma_dga
     spectrum_single = max(

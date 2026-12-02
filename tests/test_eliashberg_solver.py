@@ -4013,10 +4013,14 @@ def _write_random_intermediates(no: int, niv: int, niw: int, nq: int):
 def test_fq_estimate_bounds_the_traced_peak_of_the_pairing_vertex_build(
     setup, bare_vertex, save_fq, no, niv, niw, budget
 ):
-    """The fq model covers the traced peak of the ladder and RPA builds at one-frequency chunks and at whole momenta."""
+    """The fq model covers the traced peak of both channels' ladder and RPA builds and of their combination."""
     config.eliashberg.save_fq = save_fq
-    gamma_r, u_loc, v_nonloc = _write_random_intermediates(no, niv, niw, nq=2)
-    gamma_r = None if bare_vertex else gamma_r
+    gamma_d, u_loc, v_nonloc = _write_random_intermediates(no, niv, niw, nq=2)
+    path = config.output.eliashberg_path
+    for stem in ("vrg_q", "chi_phys_q", "vrg_middle_q"):
+        np.save(f"{path}/{stem}_magn_rank_0.npy", np.load(f"{path}/{stem}_dens_rank_0.npy"))
+    gamma_m = LocalFourPoint(gamma_d.mat, SpinChannel.MAGN, 1, 2, False, True)
+    gammas = (None, None) if bare_vertex else (gamma_d, gamma_m)
     niv_pp = min(niw // 2, niv // 2)
     build = (
         pairing_vertex.create_pairing_vertex_streaming_fq if save_fq else pairing_vertex.create_pairing_vertex_slice_q_r
@@ -4024,7 +4028,9 @@ def test_fq_estimate_bounds_the_traced_peak_of_the_pairing_vertex_build(
     dist = _make_single_rank_distributor()
     tracemalloc.start()
     try:
-        build(u_loc, v_nonloc, gamma_r, niv_pp, dist, budget, SpinChannel.DENS)
+        f_dens = build(u_loc, v_nonloc, gammas[0], niv_pp, dist, budget, SpinChannel.DENS)
+        f_magn = build(u_loc, v_nonloc, gammas[1], niv_pp, dist, budget, SpinChannel.MAGN)
+        es.combine_pairing_vertices(f_dens, f_magn)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()

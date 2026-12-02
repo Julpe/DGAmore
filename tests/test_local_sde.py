@@ -229,6 +229,8 @@ def test_create_full_vertex_from_gamma_matches_dense_padded_solve(o, full_niw, n
     assert out.niv_first == niv_full and out.niv == niv_core and out.channel == SpinChannel.DENS
     assert np.allclose(out.mat, ref[..., window], atol=1e-3)
     assert np.array_equal(gamma_r.mat, gamma_before)
+    # the bubble's summed shell relies on these rows being bit-identical
+    assert out.first_frequency_is_constant_outside(niv_core)
 
 
 def test_create_full_vertex_from_gamma_rejects_a_full_box_narrower_than_the_core_box():
