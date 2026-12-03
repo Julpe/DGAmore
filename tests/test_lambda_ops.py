@@ -128,8 +128,8 @@ def test_lambda_correction_in_sde_sp(monkeypatch, lc_type):
         chi_dens_q_before_lambda = load_four_point(lc_type, f"chi_phys_q_dens_before_lambda", SpinChannel.DENS)
         chi_magn_q_before_lambda = load_four_point(lc_type, f"chi_phys_q_magn_before_lambda", SpinChannel.MAGN)
 
-        chi_magn_corrected = LambdaCorrection.perform(chi_magn_q_before_lambda)
-        chi_dens_corrected = LambdaCorrection.perform(chi_dens_q_before_lambda)
+        chi_magn_corrected = LambdaCorrection.perform(chi_magn_q_before_lambda, quiet=True)
+        chi_dens_corrected = LambdaCorrection.perform(chi_dens_q_before_lambda, quiet=True)
 
         reference_chi_dens = load_four_point(lc_type, "chi_phys_q_dens", SpinChannel.DENS)
         reference_chi_magn = load_four_point(lc_type, "chi_phys_q_magn", SpinChannel.MAGN)
