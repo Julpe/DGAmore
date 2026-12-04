@@ -204,12 +204,9 @@ the *uncorrected* self-consistent solution to the full ``epsilon``, so the corre
 the final result. It is independent of the one-shot ``perform_lambda_correction`` of the
 :ref:`lambda correction section <lambda-correction>`, which takes precedence when both are enabled.
 
-The per-iteration single-band search differs from the one-shot one in two points: it brackets the root inside one
-branch of the sum rule, and it warm-starts from the previous iteration's :math:`\lambda`. The branch starts at the
-static divergence bound, or above it where the correction would turn the real part of a finite-frequency entry of the
-susceptibility negative (for a real susceptibility, where such an entry exceeds the static maximum), so that the
-corrected susceptibility stays positive at :math:`\omega = 0` and keeps a positive real part wherever it had one at a
-finite frequency, and it is closed at the next pole above that start. The one-shot correction is
+The per-iteration single-band search differs from the one-shot one: it scans the sum rule upward from the static
+divergence bound, so that the corrected susceptibility stays positive at :math:`\omega = 0`, and solves at its first
+sign change, the root the one-shot Newton iteration walks towards from that bound. The one-shot correction is
 unchanged by this. The reason is described on the :doc:`cooldown` page.
 
 The multi-band scheme mimics the scalar correction without being derived from it: instead of one scalar per channel

@@ -47,11 +47,12 @@ class LambdaCorrection:
     The per-iteration correction writes each channel's :math:`\lambda` into its caller's ``lambda_previous`` dict.
     """
 
-    _BRACKET_OFFSET = 1e-6  # relative offset of each bracket end inside the branch
-    _BRACKET_DELTA = 0.1  # offset above the lower end of the first open upper end and of the open-branch fallback
+    _BRACKET_OFFSET = 1e-6  # relative offset of the scan's start above the static bound
+    _BRACKET_DELTA = 0.1  # offset above the static bound of the no-root fallback when zero lies below the bound
     _BRACKET_XTOL = 1e-7  # absolute tolerance of Brent's method on lambda
-    _MAX_BRACKET_DOUBLINGS = 60  # doublings of the open upper end's distance from the lower one before giving up
-    _BRACKET_SCAN_POINTS = 64  # equal steps scanned across a closed branch whose upper end has no sign change
+    _SCAN_FINE_POINTS = 200  # geometric scan offsets from 1e-6 to 1 above the start
+    _SCAN_STEP = 0.005  # equal scan steps beyond offset 1, finer than the sign windows a complex chi leaves
+    _SCAN_REACH = 40.0  # largest scan offset above the start before the no-root fallback
 
     @staticmethod
     def get_lambda_start(chi_r: np.ndarray) -> float:
@@ -66,28 +67,6 @@ class LambdaCorrection:
         """
         w0 = chi_r.shape[-1] // 2
         return -np.min(1.0 / chi_r[..., w0].real)
-
-    @staticmethod
-    def get_lambda_branch(chi_r: np.ndarray) -> tuple[float, float]:
-        r"""
-        Returns the interval of :math:`\lambda` that carries the physical root of the sum-rule function
-        :math:`\sum_{\mathrm{q}} (1/\chi^{\mathrm{q}}_{r} + \lambda)^{-1}`, chosen so the corrected susceptibility is
-        positive at :math:`\omega = 0` and keeps a positive real part at every finite-frequency entry that had one. Its
-        lower end is the larger of the static bound (:meth:`get_lambda_start`) and the largest
-        :math:`-\mathrm{Re}(1/\chi^{\mathrm{q}}_{r})` over the :math:`\omega \neq 0` entries with a positive real part;
-        its upper end is the smallest pole :math:`-1/\mathrm{Re}\,\chi^{\mathrm{q}}_{r}` above it of an entry with a
-        negative real part, infinite when there is none.
-
-        :param chi_r: Physical susceptibility in the irreducible BZ with a trailing bosonic frequency axis,
-            shape ``[q, w]``.
-        :return: A tuple of (i) the lower end of the branch and (ii) the next pole above it, infinite when no entry
-            places one there.
-        """
-        lower = float(LambdaCorrection.get_lambda_start(chi_r))
-        finite = np.delete(chi_r, chi_r.shape[-1] // 2, axis=-1)
-        lower = max(lower, float(np.max(-(1.0 / finite[finite.real > 0.0]).real, initial=-np.inf)))
-        poles = -1.0 / chi_r.real[chi_r.real < 0.0]
-        return lower, float(np.min(poles, initial=np.inf, where=poles > lower))
 
     @staticmethod
     def apply_lambda(chi_r: np.ndarray, lambda_: float) -> np.ndarray:
@@ -152,89 +131,50 @@ class LambdaCorrection:
     ) -> tuple[float, bool]:
         r"""
         Finds :math:`\lambda` such that the momentum-summed corrected susceptibility matches the local sum
-        ``chi_r_loc_sum`` by bracketing the root inside the branch of :meth:`get_lambda_branch`, where the sum-rule
-        residual falls off from the lower end, and solving with Brent's method on the residual in double precision. Both
-        bracket ends sit a relative ``1e-6`` inside the branch; a ``lambda_previous`` inside the branch halves the
-        bracket, an open upper end is moved outward by doubling its distance from the lower end until the residual turns
-        negative (at most ``_MAX_BRACKET_DOUBLINGS`` times, else the no-root fallback is taken), and a closed upper end
-        whose residual is not negative is replaced by the first of ``64`` equal steps across the branch that is.
+        ``chi_r_loc_sum``: the first sign change of the sum-rule residual above the static bound
+        (:meth:`get_lambda_start`), the root the Newton search of :meth:`find_lambda` walks towards from that bound.
+        The residual is evaluated in double precision from a relative ``1e-6`` above the bound on, at offsets that grow
+        geometrically from ``1e-6`` to ``1`` in ``_SCAN_FINE_POINTS`` points and then in steps of ``_SCAN_STEP`` up to
+        ``_SCAN_REACH``; Brent's method solves on the first step that turns it negative. A complex entry only bends the
+        residual around :math:`-\mathrm{Re}(1/\chi^{\mathrm{q}}_{r})` without a pole, so the scan passes it.
 
         :param chi_r_mat: Physical susceptibility in the irreducible BZ, shape ``[q, w]``.
         :param chi_r_loc_sum: Target value: the local susceptibility sum (already divided by :math:`\beta`).
-        :param lambda_previous: The previous iteration's :math:`\lambda`, a genuine sum-rule root, which halves the
-            bracket when it lies inside the branch.
-        :return: A tuple of (i) the :math:`\lambda` solving the sum rule inside the branch, or, when the residual has no
-            sign change there, the no-root fallback, and (ii) whether that fallback was taken. The fallback is
-            ``lambda_previous`` when it lies inside the branch, else the neutral value: zero when zero lies inside the
-            branch, the branch midpoint on a closed branch, or the lower end plus ``_BRACKET_DELTA`` on an open one.
+        :param lambda_previous: The previous iteration's :math:`\lambda`, a genuine sum-rule root, kept when the scan
+            finds no sign change.
+        :return: A tuple of (i) the :math:`\lambda` solving the sum rule, or, when the residual has no sign change
+            within the scan, the no-root fallback, and (ii) whether that fallback was taken. The fallback is
+            ``lambda_previous`` when it lies above the static bound, else zero when zero does, else the bound plus
+            ``_BRACKET_DELTA``.
         """
         chi_r_mat = chi_r_mat.astype(np.complex128, copy=False)
-        lambda_lo, lambda_hi = LambdaCorrection.get_lambda_branch(chi_r_mat)
         factor = 1 / config.sys.beta / config.lattice.k_grid.nk_tot
-        offset = LambdaCorrection._BRACKET_OFFSET
+        counts = config.lattice.k_grid.irrk_count[:, None]
 
         def residual(lambda_: float) -> float:
-            chi_lam = LambdaCorrection.apply_lambda(chi_r_mat, lambda_)
-            return ((config.lattice.k_grid.irrk_count[:, None] * chi_lam).sum() * factor - chi_r_loc_sum).real
+            return ((counts * LambdaCorrection.apply_lambda(chi_r_mat, lambda_)).sum() * factor - chi_r_loc_sum).real
 
-        lower = lambda_lo + offset * max(1.0, abs(lambda_lo))
-        upper = np.inf if np.isinf(lambda_hi) else lambda_hi - offset * max(1.0, abs(lambda_hi))
-        branch_lower, branch_upper = lower, upper
+        lambda_lo = float(LambdaCorrection.get_lambda_start(chi_r_mat))
+        lower = lambda_lo + LambdaCorrection._BRACKET_OFFSET * max(1.0, abs(lambda_lo))
+        if residual(lower) > 0.0:
+            fine = np.geomspace(1e-6, 1.0, LambdaCorrection._SCAN_FINE_POINTS)
+            coarse = np.arange(1.0, LambdaCorrection._SCAN_REACH, LambdaCorrection._SCAN_STEP)
+            previous = lower
+            for trial in lower + np.concatenate([fine, coarse]):
+                if residual(trial) < 0.0:
+                    return float(opt.brentq(residual, previous, trial, xtol=LambdaCorrection._BRACKET_XTOL)), False
+                previous = trial
 
-        if lambda_previous is not None and lower < lambda_previous < upper:
-            if residual(lambda_previous) > 0.0:
-                lower = lambda_previous
-            else:
-                upper = lambda_previous
-
-        if np.isinf(upper):
-            upper = max(lower, lambda_lo + LambdaCorrection._BRACKET_DELTA)
-            for _ in range(LambdaCorrection._MAX_BRACKET_DOUBLINGS):
-                if residual(upper) < 0.0:
-                    break
-                upper = lambda_lo + 2.0 * (upper - lambda_lo)
-            else:
-                # no sign change within reach of the doublings: the no-root fallback below decides
-                config.logger.warning("Lambda correction could not bracket the sum-rule root inside the branch.")
-                upper = lower
-        elif residual(upper) >= 0.0:
-            scan = np.linspace(lower, upper, LambdaCorrection._BRACKET_SCAN_POINTS)
-            upper = next((trial for trial in scan if residual(trial) < 0.0), lower)
-
-        if upper <= lower or residual(lower) <= 0.0:
-            has_genuine_previous = lambda_previous is not None and branch_lower < lambda_previous < branch_upper
-            if has_genuine_previous:
-                fallback, which = lambda_previous, f"the previous iteration's lambda {lambda_previous:.6f}"
-            elif branch_lower < 0.0 < branch_upper:
-                fallback, which = 0.0, "zero (no correction)"
-            elif np.isinf(branch_upper):
-                fallback, which = lambda_lo + LambdaCorrection._BRACKET_DELTA, "the lower end plus delta"
-            else:
-                fallback, which = 0.5 * (branch_lower + branch_upper), "the branch midpoint"
-            config.logger.warning(
-                f"Lambda correction found no sum-rule root on the branch ({lambda_lo:.6f}, {lambda_hi:.6f}); "
-                f"keeping {which}."
-            )
-            return fallback, True
-
-        return float(opt.brentq(residual, lower, upper, xtol=LambdaCorrection._BRACKET_XTOL)), False
-
-    @staticmethod
-    def _warm_start_suffix(lambda_previous: dict | None, channel: SpinChannel) -> str:
-        r"""
-        Returns the log line's suffix naming the warm start the bracketed search was seeded with, or an empty string
-        when the Newton search ran.
-
-        :param lambda_previous: The per-iteration :math:`\lambda` of each corrected channel, keyed by the channel
-            value, or ``None`` for the one-shot correction.
-        :param channel: Spin channel of the object (see :class:`SpinChannel`).
-        :return: The suffix appended to the determined-lambda log line.
-        """
-        if lambda_previous is None:
-            return ""
-        previous = lambda_previous.get(channel.value)
-        start = "none" if previous is None else f"{previous:.6f}"
-        return f" (bounded, warm start from {start})"
+        if lambda_previous is not None and lambda_previous > lower:
+            fallback, which = lambda_previous, f"the previous iteration's lambda {lambda_previous:.6f}"
+        elif lower < 0.0:
+            fallback, which = 0.0, "zero (no correction)"
+        else:
+            fallback, which = lambda_lo + LambdaCorrection._BRACKET_DELTA, "the lower end plus delta"
+        config.logger.warning(
+            f"Lambda correction found no sum-rule root above the static bound {lambda_lo:.6f}; keeping {which}."
+        )
+        return fallback, True
 
     @staticmethod
     def perform_single(
@@ -248,9 +188,9 @@ class LambdaCorrection:
         :param chi_r: Physical (single-band) susceptibility in the irreducible BZ.
         :param chi_r_loc_sum: Target local susceptibility sum (already divided by :math:`\beta`).
         :param lambda_previous: The per-iteration :math:`\lambda` of each corrected channel, keyed by the channel
-            value: when given, :meth:`find_lambda_bounded` runs warm-started with this channel's entry and the
-            determined :math:`\lambda` is written back into the dict only when it is a genuine sum-rule root, so a
-            fallback value never persists into the next iteration's warm start; ``None`` runs :meth:`find_lambda`.
+            value: when given, :meth:`find_lambda_bounded` runs with this channel's entry as its no-root fallback and
+            the determined :math:`\lambda` is written back into the dict only when it is a genuine sum-rule root, so a
+            fallback value never becomes a later iteration's fallback; ``None`` runs :meth:`find_lambda`.
         :return: A tuple of (i) the corrected susceptibility in the irreducible BZ and half bosonic frequency
             range, and (ii) the determined :math:`\lambda`.
         """
@@ -300,14 +240,13 @@ class LambdaCorrection:
                 chi_phys_q_r.channel,
                 num_vn_dimensions=0,
             ).to_full_niw_range_by_conjugation()
-            suffix = LambdaCorrection._warm_start_suffix(lambda_previous, chi_phys_q_r.channel)
             chi_phys_q_r, lambda_r = LambdaCorrection.perform_single(
                 chi_phys_q_r, chi_r_loc.mat.sum() / config.sys.beta, lambda_previous
             )
             chi_r_loc.free()
             logger.info(
                 f"Lambda correction for the {chi_phys_q_r.channel.value} channel applied with lambda = "
-                f"{lambda_r:.6f}{suffix}."
+                f"{lambda_r:.6f}."
             )
 
             if not quiet:
@@ -343,11 +282,10 @@ class LambdaCorrection:
         chi_magn_loc_sum = (chi_dens_loc.mat + chi_magn_loc.mat).sum() - 1 / config.lattice.k_grid.nk_tot * (
             config.lattice.k_grid.irrk_count[:, None, None, None, None, None] * chi_phys_q_dens.mat
         ).sum()
-        suffix = LambdaCorrection._warm_start_suffix(lambda_previous, chi_phys_q_r.channel)
         chi_phys_q_r, lambda_r = LambdaCorrection.perform_single(
             chi_phys_q_r, chi_magn_loc_sum / config.sys.beta, lambda_previous
         )
-        logger.info(f"Lambda correction 'sp' applied. Lambda for magn channel is: {lambda_r:.6f}{suffix}.")
+        logger.info(f"Lambda correction 'sp' applied. Lambda for magn channel is: {lambda_r:.6f}.")
 
         if not quiet:
             with open(os.path.join(config.output.output_path, f"lambda_{config.lambda_correction.type}.txt"), "a") as f:
