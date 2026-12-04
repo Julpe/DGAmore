@@ -55,7 +55,8 @@ From here you are ready to make changes, run the code, and run the tests.
 
 When you would like to contribute code, the following workflow keeps things smooth for everyone:
 
-1. **Create a branch** on your fork for your changes, so that your work is easy to follow and review.
+1. **Create a branch** on your fork for your changes, so that your work is easy to follow and review. Branch names are
+   CamelCase, such as `CoolNewFeature` or `BugfixOfSomeCode`, rather than kebab-case or snake_case.
 2. **Write your code and add tests for it.** New functionality should come with tests that cover it, and existing
    functionality should keep working. The test suite lives in the `tests/` directory, and `tests/conftest.py`
    provides a number of fixtures (including an in-process fake MPI runtime) that make it easier to write tests without
