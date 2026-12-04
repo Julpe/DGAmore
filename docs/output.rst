@@ -59,12 +59,25 @@ an annihilation operator and the second and fourth to a creation operator.
 **Bosonic frequencies.** A quantity with a bosonic frequency axis is always saved over the **positive slice only**,
 that is over :math:`\omega \geq 0`. The axis therefore has ``niw_core + 1`` entries and index ``i`` corresponds to
 :math:`\omega_i = 2 i \pi / \beta`, with index ``0`` being :math:`\omega = 0`. The negative half is not stored because
-it follows from the time-reversal symmetry
+it follows from the positive one. Complex conjugation reverses the orbital indices and exchanges the fermionic
+frequencies at the same momentum,
 
-.. math:: F^{-\omega,-\nu,-\nu'}_{1234} = \left(F^{\omega\nu\nu'}_{1234}\right)^{*} .
+.. math:: F^{(\mathbf{q},-\omega)\nu\nu'}_{1234} = \left(F^{(\mathbf{q},\omega)(-\nu')(-\nu)}_{4321}\right)^{*} ,
 
-Use :meth:`~dgamore.local_n_point.LocalNPoint.to_full_niw_range` to restore the signed bosonic axis after loading, or
-:meth:`~dgamore.local_n_point.LocalNPoint.to_negative_niw_range` to obtain the negative block by itself.
+so it maps an object onto itself only if the object is symmetric under this reversal of its legs: a susceptibility,
+the bare bubble, or a full or irreducible vertex. For these,
+:meth:`~dgamore.local_four_point.LocalFourPoint.to_full_niw_range_by_conjugation` restores the signed bosonic axis
+exactly, directly on the stored irreducible zone. A one-sided object, such as a three-leg vertex, is restored by
+:meth:`~dgamore.local_n_point.LocalNPoint.to_full_niw_range` (or
+:meth:`~dgamore.local_n_point.LocalNPoint.to_negative_niw_range` for the negative block alone) through time reversal,
+which holds for a Hamiltonian with real matrix elements:
+
+.. math:: F^{(\mathbf{q},-\omega)(-\nu)(-\nu')}_{1234} = \left(F^{(-\mathbf{q},\omega)\nu\nu'}_{1234}\right)^{*} .
+
+Both methods keep the momentum, so for a momentum-dependent one-sided object they are exact per momentum only if
+:math:`H(\mathbf{k}) = H(-\mathbf{k})` (always true for one band), and in every case inside a plain sum over the full
+Brillouin zone, without a further momentum-dependent factor. On the full zone,
+``flip_momentum_axis().to_negative_niw_range()`` gives its exact negative block.
 
 **Fermionic frequencies.** Fermionic axes are stored over the full, signed range. An axis with ``niv`` positive
 frequencies therefore has ``2 * niv`` entries, running from :math:`\nu = -\mathrm{niv}` to
@@ -138,7 +151,7 @@ particle-particle diagrams:
    )
 
    # the file holds omega >= 0 only, so restore the signed bosonic axis before using the object
-   gamma_dens = gamma_dens.to_full_niw_range()
+   gamma_dens = gamma_dens.to_full_niw_range_by_conjugation()
 
 Momentum-dependent four-point quantities
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -182,8 +195,8 @@ rediscover it from the same ``wannier_hr.dat``:
    ek = Hamiltonian().read_hr_w2k(f"{run}/wannier_hr.dat").get_ek(k_grid)
    k_grid.specify_auto_symmetries(ek, orbitals=None)
 
-   # restore the signed bosonic axis and unfold to the full zone
-   chi_phys_dens = chi_phys_dens.to_full_niw_range().map_to_full_bz(k_grid)
+   # restore the signed bosonic axis on the irreducible zone and unfold to the full zone
+   chi_phys_dens = chi_phys_dens.to_full_niw_range_by_conjugation().map_to_full_bz(k_grid)
 
 The discovery has to happen before the unfold: on an auto grid the symmetry-related momenta of a star carry an orbital
 rotation, and :meth:`~dgamore.n_point_base.IAmNonLocal.map_to_full_bz` applies it from the data

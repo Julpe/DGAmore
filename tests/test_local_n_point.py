@@ -6,7 +6,6 @@
 
 import itertools
 import os
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -475,32 +474,15 @@ def test_save_with_a_fermionic_cutoff_writes_the_cut_object(monkeypatch, tmp_pat
     assert np.array_equal(obj.mat, mat)
 
 
-def test_saves_matrix_calls_to_full_niw_range_when_full_range(monkeypatch):
-    """save converts to full then half niw range before writing for a full-range object."""
-    mat = np.zeros((4, 4, 10))
-    obj = LocalNPoint(mat, 2, 1, 1, full_niw_range=True)
-    mock_full, mock_half, mock_save = MagicMock(), MagicMock(), MagicMock()
-    monkeypatch.setattr(obj, "to_full_niw_range", mock_full)
-    monkeypatch.setattr(obj, "to_half_niw_range", mock_half)
-    monkeypatch.setattr(np, "save", mock_save)
-    obj.save(output_dir="dir", name="full_range")
-    mock_full.assert_called_once()
-    mock_half.assert_called_once()
-    mock_save.assert_called_once()
-
-
-def test_saves_matrix_calls_to_half_niw_range_when_half_range(monkeypatch):
-    """save only converts to half niw range before writing for a half-range object."""
-    mat = np.zeros((4, 4, 10))
-    obj = LocalNPoint(mat, 2, 1, 1, full_niw_range=False)
-    mock_full, mock_half, mock_save = MagicMock(), MagicMock(), MagicMock()
-    monkeypatch.setattr(obj, "to_full_niw_range", mock_full)
-    monkeypatch.setattr(obj, "to_half_niw_range", mock_half)
-    monkeypatch.setattr(np, "save", mock_save)
-    obj.save(output_dir="dir", name="half_range")
-    mock_full.assert_not_called()
-    mock_half.assert_called_once()
-    mock_save.assert_called_once()
+@pytest.mark.parametrize("full_niw_range", [True, False])
+def test_save_writes_the_positive_half_and_leaves_the_object_unchanged(monkeypatch, tmp_path, full_niw_range):
+    """save writes the w >= 0 half and leaves the object as it was (a full-range w < 0 half is not rebuilt)."""
+    monkeypatch.setattr(np, "save", _real_np_save)
+    mat = (np.arange(4 * 4 * 5 * 6) + 1j).reshape(4, 4, 5, 6).astype(np.complex64)
+    obj = LocalNPoint(mat.copy(), 2, 1, 1, full_niw_range=full_niw_range)
+    obj.save(output_dir=str(tmp_path), name="dump")
+    assert np.array_equal(np.load(tmp_path / "dump.npy"), mat[:, :, 2:] if full_niw_range else mat)
+    assert np.array_equal(obj.mat, mat) and obj.full_niw_range == full_niw_range
 
 
 def test_symmetrizes_orbitals_correctly():
