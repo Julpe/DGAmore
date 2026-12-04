@@ -928,6 +928,47 @@ class LocalFourPoint(LocalNPoint, IHaveChannel):
         self.mat = result
         return self
 
+    def to_full_niw_range_by_conjugation(self):
+        r"""
+        Converts the object to the full bosonic frequency range and returns the original object, building the
+        :math:`\omega < 0` half by complex conjugation alone,
+        :math:`F^{(-\omega)\nu\nu'}_{1234} = (F^{\omega(-\nu')(-\nu)}_{4321})^{*}`, at the same momentum. Unlike
+        :meth:`to_full_niw_range` this needs neither time reversal nor inversion, but it holds only for an object that
+        is its own partner under the reversal of its legs: a susceptibility, the bare bubble, or a full or irreducible
+        vertex. A one-sided object, such as a three-leg vertex, a self-energy kernel or a product of non-commuting
+        factors, has a different partner and needs :meth:`to_full_niw_range`.
+
+        :return: ``self`` over the full (signed) bosonic range (a no-op without a bosonic axis or when already full).
+        :raises ValueError: If the object is in pp notation, holds only :math:`\nu \geq 0`, or has two fermionic axes
+            of different lengths.
+        """
+        if self.num_wn_dimensions == 0 or self.full_niw_range:
+            return self
+        if self.frequency_notation != FrequencyNotation.PH:
+            raise ValueError("Completion by complex conjugation is only implemented for the ph notation.")
+        if self.num_vn_dimensions > 0 and not self.full_niv_range:
+            raise ValueError("Completion by complex conjugation needs the full fermionic range.")
+        if self.num_vn_dimensions == 2 and self.mat.shape[-1] != self.mat.shape[-2]:
+            raise ValueError("Completion by complex conjugation needs fermionic axes of equal length.")
+
+        # the partner F^{w v' v}_{4321} as a view; its time-reversal completion is the conjugation completion of self
+        axes = list(range(self.mat.ndim))
+        first_orbital = self.mat.ndim - self.num_vn_dimensions - 5
+        axes[first_orbital : first_orbital + 4] = axes[first_orbital : first_orbital + 4][::-1]
+        if self.num_vn_dimensions == 2:
+            axes[-2:] = axes[-1], axes[-2]
+        partner = self._clone_without_mat()
+        partner.mat = self.mat.transpose(axes)
+        partner.to_full_niw_range()
+
+        positive = [slice(None)] * self.mat.ndim
+        positive[first_orbital + 4] = slice(self.mat.shape[first_orbital + 4] - 1, None)
+        partner.mat[tuple(positive)] = self.mat
+        self.mat = partner.mat
+        self._full_niw_range = True
+        self.update_original_shape()
+        return self
+
     def change_frequency_notation_ph_to_pp_w0(self):
         r"""
         Converts the frequency notation from ph to pp at the bosonic frequency :math:`\omega' = 0`, returning a copy.

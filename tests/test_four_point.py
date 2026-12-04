@@ -238,17 +238,104 @@ def test_add_inplace_rejects_vn_extension(rng):
         a.add(b, copy=False)
 
 
-def test_add_inplace_reverts_other_niw_range(rng):
-    """copy=False converts a full-niw other to half for the op, then restores its range (non-destructive to other)."""
+def _full_niw_block(rng, num_vn, local=False):
+    """Builds a full-niw (Local)FourPoint whose random w < 0 half is not the conjugate of its w >= 0 half."""
     nq, qtot, o, niw, niv = (4, 4, 1), 16, 2, 3, 3
-    a = _kernel_block(rng, SpinChannel.DENS)  # half niw range
-    full_shape = (qtot, o, o, o, o, 2 * niw + 1, 2 * niv)
-    full_mat = rng.standard_normal(full_shape) + 1j * rng.standard_normal(full_shape)
-    b = FourPoint(full_mat, SpinChannel.MAGN, nq, 1, 1, True, True, True, FrequencyNotation.PH)
+    shape = ((o,) * 4 if local else (qtot,) + (o,) * 4) + (2 * niw + 1,) + (2 * niv,) * num_vn
+    mat = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex64)
+    if local:
+        return LocalFourPoint(mat, SpinChannel.MAGN, 1, num_vn, True, True, FrequencyNotation.PH)
+    return FourPoint(mat, SpinChannel.MAGN, nq, 1, num_vn, True, True, True, FrequencyNotation.PH)
+
+
+def test_add_inplace_leaves_a_full_niw_other_unchanged(rng):
+    """copy=False reads a full-niw other through its w >= 0 half and leaves other's array untouched."""
+    a, b = _kernel_block(rng, SpinChannel.DENS), _full_niw_block(rng, 1)
+    b_mat = b.mat.copy()
     ref = deepcopy(a) + deepcopy(b)
     a.add(b, copy=False)
     assert np.array_equal(a.mat, ref.mat)
-    assert b.full_niw_range
+    assert np.array_equal(b.mat, b_mat) and b.full_niw_range
+
+
+@pytest.mark.parametrize(
+    "operation, num_vn_a, num_vn_b, local_b",
+    [
+        (lambda a, b: a + b, 2, 2, False),
+        (lambda a, b: a - b, 1, 2, True),
+        (lambda a, b: a + b, 1, 0, False),
+        (lambda a, b: a * b, 1, 1, False),
+        (lambda a, b: a @ b, 2, 2, False),
+        (lambda a, b: a @ b, 2, 1, True),
+    ],
+    ids=["add", "sub_local", "add_vn_broadcast", "mul", "matmul_compound", "matmul_einsum_local"],
+)
+def test_operations_leave_full_niw_operands_unchanged(rng, operation, num_vn_a, num_vn_b, local_b):
+    """Arithmetic reads full-niw operands through their w >= 0 halves: neither is changed or rebuilt."""
+    a, b = _full_niw_block(rng, num_vn_a), _full_niw_block(rng, num_vn_b, local=local_b)
+    a_mat, b_mat = a.mat.copy(), b.mat.copy()
+    ref = operation(a.copy().to_half_niw_range(), b.copy().to_half_niw_range())
+    result = operation(a, b)
+    assert np.array_equal(a.mat, a_mat) and a.full_niw_range
+    assert np.array_equal(b.mat, b_mat) and b.full_niw_range
+    assert np.allclose(result.mat, ref.mat, rtol=1e-6, atol=0) and not result.full_niw_range
+
+
+def _rice_mele_ladder_objects(nk=8, niw=3, niv=6, beta=5.0, mu=0.3):
+    """Returns the summed bubble [q, o1, o2, o3, o4, w], the bubble [..., w, v] and the ladder susceptibility
+    (chi0^-1 + U)^-1 [..., w, v, v'] of a two-orbital chain with real hoppings and no inversion (signed w range)."""
+    k = 2 * np.pi * np.arange(nk) / nk
+    ek = np.zeros((nk, 2, 2), dtype=complex)
+    ek[:, 0, 0], ek[:, 1, 1] = 0.4, -0.4
+    ek[:, 0, 1] = 1.0 + 0.6 * np.exp(-1j * k)
+    ek[:, 1, 0] = np.conj(ek[:, 0, 1])
+    n_big = niv + niw
+    nu = (2 * np.arange(-n_big, n_big) + 1) * np.pi / beta
+    g = np.linalg.inv((1j * nu[None, :, None, None] + mu) * np.eye(2) - ek[:, None])  # [k, v, o1, o2]
+    w, v = np.arange(-niw, niw + 1), np.arange(-niv, niv)
+    g_kq = np.stack([np.roll(g, iq, axis=0) for iq in range(nk)])[:, :, v[None, :] - w[:, None] + n_big]  # G(k-q, v-w)
+    chi0 = -beta / nk * np.einsum("kvad,qkwvcb->qabcdwv", g[:, v + n_big], g_kq)
+    u = np.random.default_rng(3).standard_normal((2,) * 4)
+    u = (u + u.transpose(1, 0, 3, 2)) / 2
+    u = (u + u.transpose(2, 3, 0, 1)) / 2  # real, u_1234 = u_2143 = u_3412
+    shape = (nk, 2 * niw + 1, 4 * 2 * niv, 4 * 2 * niv)
+    x0 = (chi0[..., None] * np.eye(2 * niv)).transpose(0, 5, 1, 2, 6, 4, 3, 7).reshape(shape)
+    u_c = np.broadcast_to(u.transpose(0, 1, 3, 2)[:, :, None, :, :, None], (2, 2, 2 * niv) * 2).reshape(shape[2:])
+    chi = np.linalg.inv(np.linalg.inv(x0) + u_c / beta**2)
+    chi = chi.reshape(nk, 2 * niw + 1, 2, 2, 2 * niv, 2, 2, 2 * niv).transpose(0, 2, 3, 6, 5, 1, 4, 7)
+    return chi0.sum(axis=-1), chi0, chi
+
+
+@pytest.mark.parametrize("num_vn", [0, 1, 2])
+def test_to_full_niw_range_by_conjugation_is_exact_per_momentum_without_inversion(num_vn):
+    """Conjugation at the same q rebuilds w < 0 of a two-sided object without inversion; time reversal at the same q
+    does not."""
+    full = _rice_mele_ladder_objects()[num_vn].astype(np.complex64)
+    niw = full.shape[5] // 2
+    half = FourPoint(full[:, :, :, :, :, niw:].copy(), SpinChannel.DENS, (8, 1, 1), 1, num_vn, False, True, True)
+    atol = 1e-5 * np.abs(full).max()
+    rebuilt = half.copy().to_full_niw_range_by_conjugation()
+    assert rebuilt.full_niw_range and np.allclose(rebuilt.mat, full, rtol=0, atol=atol)
+    assert not np.allclose(half.to_full_niw_range().mat, full, rtol=0, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "shape, num_vn, full_niv_range, notation",
+    [
+        ((16, 2, 2, 2, 2, 4, 6, 6), 2, True, FrequencyNotation.PP),
+        ((16, 2, 2, 2, 2, 4, 6), 1, False, FrequencyNotation.PH),
+        ((16, 2, 2, 2, 2, 4, 6, 8), 2, True, FrequencyNotation.PH),
+    ],
+    ids=["pp_notation", "half_niv_range", "unequal_fermionic_axes"],
+)
+def test_to_full_niw_range_by_conjugation_rejects_objects_without_a_partner(
+    rng, shape, num_vn, full_niv_range, notation
+):
+    """pp notation, a half fermionic range and fermionic axes of different lengths cannot be completed and raise."""
+    mat = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    obj = FourPoint(mat, SpinChannel.DENS, (4, 4, 1), 1, num_vn, False, full_niv_range, True, notation)
+    with pytest.raises(ValueError):
+        obj.to_full_niw_range_by_conjugation()
 
 
 def _channel_interactions(rng, o=2, qtot=16, nq=(4, 4, 1)):

@@ -387,9 +387,25 @@ class LocalNPoint(IHaveMat):
         return copy
 
     def to_full_niw_range(self):
-        """
-        Converts the object to the full bosonic frequency range and returns the original object. For details, we refer
-        to Eq. (2.39) and the associated text in Georg Rohringer's PhD thesis. This corresponds to complex-conjugation symmetry.
+        r"""
+        Converts the object to the full bosonic frequency range and returns the original object. The
+        :math:`\omega < 0` half is built from the stored :math:`\omega \geq 0` half via
+        :math:`F^{(-\omega)(-\nu)(-\nu')}_{1234} = (F^{\omega\nu\nu'}_{1234})^{*}`, which holds under time reversal,
+        i.e. for a Hamiltonian with real matrix elements. Complex conjugation alone also reverses the orbital indices
+        and exchanges the fermionic frequencies,
+        :math:`F^{\omega\nu\nu'}_{1234} = (F^{(-\omega)(-\nu')(-\nu)}_{4321})^{*}` (Eq. (2.39) of Georg Rohringer's PhD
+        thesis).
+
+        Time reversal also flips the momentum,
+        :math:`F^{(\mathbf{q},-\omega)(-\nu)(-\nu')}_{1234} = (F^{(-\mathbf{q},\omega)\nu\nu'}_{1234})^{*}`, but a
+        momentum-dependent object gets its :math:`\omega < 0` half at the same momentum. Per momentum this is exact only
+        for :math:`H(\mathbf{k}) = H(-\mathbf{k})` (always true for one band); a plain sum over the full Brillouin zone,
+        :math:`\sum_{\mathbf{q}} F(\mathbf{q})`, is exact in every case, but a sum with a further momentum-dependent
+        factor, such as :math:`\sum_{\mathbf{q}} K(\mathbf{q}) G(\mathbf{k}-\mathbf{q})`, is not. A susceptibility or
+        vertex is completed exactly at the same momentum by
+        :meth:`~dgamore.local_four_point.LocalFourPoint.to_full_niw_range_by_conjugation`; for any other object on the
+        full Brillouin zone, ``flip_momentum_axis().to_negative_niw_range()`` gives the exact :math:`\omega \leq 0`
+        block.
 
         :return: ``self`` over the full (signed) bosonic range (a no-op if there is no bosonic axis or it is already full).
         """
@@ -443,6 +459,24 @@ class LocalNPoint(IHaveMat):
         self.update_original_shape()
         self._full_niw_range = False
         return self
+
+    def _half_niw_view(self):
+        r"""
+        Returns ``self`` if it holds only :math:`\omega \geq 0` or has no bosonic axis, else a new object whose array
+        is a view of the :math:`\omega \geq 0` half of this object's array: nothing is copied and ``self`` is unchanged.
+
+        :return: ``self`` or a half (positive) bosonic range view of it.
+        """
+        if self.num_wn_dimensions == 0 or not self.full_niw_range:
+            return self
+        axis = -(self.num_wn_dimensions + self.num_vn_dimensions)
+        slicer = [slice(None)] * self.mat.ndim
+        slicer[axis] = slice(self.current_shape[axis] // 2, None)
+        view = self._clone_without_mat()
+        view.mat = self.mat[tuple(slicer)]
+        view._full_niw_range = False
+        view.update_original_shape()
+        return view
 
     def take_wn_slice(self, start: int, stop: int, copy: bool = True):
         r"""
@@ -510,7 +544,9 @@ class LocalNPoint(IHaveMat):
         :math:`F^{-\omega,-\nu,-\nu'}_{1234} = (F^{\omega\nu\nu'}_{1234})^{*}`. The bosonic axis order is kept so that
         index ``i`` corresponds to :math:`\omega = -i` (index 0 is :math:`\omega = 0`); only the fermionic axes are
         flipped and the whole array is conjugated. This is the negative-frequency counterpart of
-        :meth:`to_full_niw_range`, and it is its own inverse (applying it twice returns the original object).
+        :meth:`to_full_niw_range`, and it is its own inverse (applying it twice returns the original object). The
+        momentum is kept, so a momentum-dependent object needs the conditions stated in :meth:`to_full_niw_range`;
+        applied to ``flip_momentum_axis()`` of a full Brillouin zone object, the block is exact under time reversal.
 
         **Only allowed for an object already in the half (positive) bosonic frequency range** (``full_niw_range`` must
         be ``False`` and a bosonic frequency dimension must exist); ``self`` is left unchanged. Memory-lean: the
@@ -602,7 +638,8 @@ class LocalNPoint(IHaveMat):
 
     def save(self, output_dir: str = "./", name: str = "please_give_me_a_name", niv_cut: int | None = None) -> None:
         """
-        Saves the content of the matrix to a numpy file. Always saves it in half the niw range to save storage space.
+        Saves the content of the matrix to a numpy file. Always saves the half (positive) niw range to save storage
+        space, written from a view, so the object itself is left unchanged.
         With ``niv_cut`` only that many fermionic frequencies per sign are written, the file then holding what
         :meth:`cut_niv` would give; the window is written from a view, so no cut copy is made. The file is forced to
         disk and dropped from the page cache right away (see :func:`flush_and_drop`), so the dumps of a rank never
@@ -613,13 +650,10 @@ class LocalNPoint(IHaveMat):
         :param niv_cut: Number of fermionic frequencies (per sign) to write, or ``None`` for all.
         :return: None.
         """
-        is_self_full_niw_range = self.full_niw_range
         path = os.path.join(output_dir, f"{name}.npy")
-        mat = self.to_half_niw_range().mat
+        mat = self._half_niw_view().mat
         np.save(path, mat if niv_cut is None else mat[self._vn_window(niv_cut)], allow_pickle=False)
         flush_and_drop(path)
-        if is_self_full_niw_range:
-            self.to_full_niw_range()
 
     def _symmetrize_orbitals(self, orbitals: list | np.ndarray, orbital_axes: tuple):
         """

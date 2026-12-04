@@ -254,7 +254,7 @@ class LambdaCorrection:
         :return: A tuple of (i) the corrected susceptibility in the irreducible BZ and half bosonic frequency
             range, and (ii) the determined :math:`\lambda`.
         """
-        chi_r = chi_r.to_full_niw_range()
+        chi_r = chi_r.to_full_niw_range_by_conjugation()
         chi_r_mat = chi_r.compress_q_dimension().mat.squeeze()
         if lambda_previous is None:
             lambda_r = LambdaCorrection.find_lambda(chi_r_mat, chi_r_loc_sum)
@@ -299,7 +299,7 @@ class LambdaCorrection:
                 output_files.npy_path(config.output.output_path, output_files.local_name("chi", chi_phys_q_r.channel)),
                 chi_phys_q_r.channel,
                 num_vn_dimensions=0,
-            ).to_full_niw_range()
+            ).to_full_niw_range_by_conjugation()
             suffix = LambdaCorrection._warm_start_suffix(lambda_previous, chi_phys_q_r.channel)
             chi_phys_q_r, lambda_r = LambdaCorrection.perform_single(
                 chi_phys_q_r, chi_r_loc.mat.sum() / config.sys.beta, lambda_previous
@@ -329,14 +329,14 @@ class LambdaCorrection:
             ),
             SpinChannel.DENS,
             num_vn_dimensions=0,
-        ).to_full_niw_range()
+        ).to_full_niw_range_by_conjugation()
 
         chi_dens_loc, chi_magn_loc = [
             LocalFourPoint.load(
                 output_files.npy_path(config.output.output_path, output_files.local_name("chi", channel)),
                 channel,
                 num_vn_dimensions=0,
-            ).to_full_niw_range()
+            ).to_full_niw_range_by_conjugation()
             for channel in [SpinChannel.DENS, SpinChannel.MAGN]
         ]
 
@@ -896,7 +896,7 @@ class MultiOrbitalLambdaCorrection:
         """
         beta = config.sys.beta
         q_grid = config.lattice.k_grid
-        chi_r = chi_r.to_full_niw_range()
+        chi_r = chi_r.to_full_niw_range_by_conjugation()
 
         # The complex128 susceptibility is cached on the irreducible wedge only (never inverted - the calibration
         # runs in resolvent form); the Newton expands the slices to the full BZ on the fly.
@@ -941,7 +941,7 @@ class MultiOrbitalLambdaCorrection:
             output_files.npy_path(config.output.output_path, output_files.local_name("chi", channel)),
             channel,
             num_vn_dimensions=0,
-        ).to_full_niw_range()
+        ).to_full_niw_range_by_conjugation()
         s_r = chi_r_loc.to_compound_indices().mat.astype(np.complex128).sum(axis=0) / config.sys.beta
         chi_r_loc.free()
         return s_r
@@ -986,7 +986,7 @@ class MultiOrbitalLambdaCorrection:
                 has_compressed_q_dimension=True,
                 nq=chi_phys_q_r.nq,
             )
-            chi_dens = chi_dens.to_full_niw_range().to_compound_indices()
+            chi_dens = chi_dens.to_full_niw_range_by_conjugation().to_compound_indices()
             q_grid = config.lattice.k_grid
             # ponytail: the density residual at zero mass reuses _residual (one needless batched inverse per
             # frequency); sum the expanded slices directly if that shows up in a profile
@@ -1028,9 +1028,8 @@ class MultiOrbitalLambdaCorrection:
         """
         n_bands = chi_r.n_bands
         q_grid = config.lattice.k_grid
-        summed = chi_r.copy().to_full_niw_range().map_to_full_bz(q_grid).to_compound_indices().mat.sum(axis=(0, 1)) / (
-            config.sys.beta * q_grid.nk_tot
-        )
+        full = chi_r.copy().to_full_niw_range_by_conjugation().map_to_full_bz(q_grid)
+        summed = full.to_compound_indices().mat.sum(axis=(0, 1)) / (config.sys.beta * q_grid.nk_tot)
         return np.array([summed[a * n_bands + a, a * n_bands + a].real for a in range(n_bands)])
 
     @staticmethod

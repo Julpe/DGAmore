@@ -1295,8 +1295,8 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         """
         Adds a FourPoint, LocalFourPoint, Interaction or LocalInteraction object (or a numpy array, float, int or
         complex number) to this one. How the vertices are added depends on their frequency and momentum dimensions.
-        Operands with different niw ranges are first brought to the half niw range, and the result stays in the half
-        niw range to save memory.
+        Full-range operands are read through views of their half niw range and are left unchanged (``copy=False``
+        converts ``self`` to the half niw range in place); the result stays in the half niw range to save memory.
 
         :param other: A :class:`FourPoint`, :class:`LocalFourPoint`, :class:`Interaction`, :class:`LocalInteraction`,
             numpy array, or number. Local operands are broadcast over the momentum axis, and an operand without
@@ -1372,11 +1372,12 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
                 "broadcast (an operand without fermionic frequency dimensions)."
             )
 
-        self_full_niw_range = self.full_niw_range
-        other_full_niw_range = other.full_niw_range
-
+        # full-range operands are read through views of their w >= 0 halves, so they are neither changed nor rebuilt
+        half = self._half_niw_view()
+        if copy and half is not self:
+            return half._add(other, subtract)
         self.to_half_niw_range()
-        other = other.to_half_niw_range()
+        other = other._half_niw_view()
 
         if vn_broadcast:
             if isinstance(other, FourPoint):
@@ -1390,7 +1391,7 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
             vn_axes = tuple(range(-num_vn, 0))
             self_mat = np.expand_dims(self.mat, vn_axes) if self.num_vn_dimensions == 0 else self.mat
             other_mat = np.expand_dims(other_mat, vn_axes) if other.num_vn_dimensions == 0 else other_mat
-            result = FourPoint(
+            return FourPoint(
                 op(self_mat, other_mat),
                 channel,
                 self.nq,
@@ -1401,12 +1402,6 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
                 self.has_compressed_q_dimension,
                 self.frequency_notation,
             )
-
-            if self_full_niw_range:
-                self.to_full_niw_range()
-            if other_full_niw_range:
-                other = other.to_full_niw_range()
-            return result
 
         if not isinstance(other, FourPoint):
             # if other is LocalFourPoint
@@ -1424,8 +1419,6 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
                 self.channel = channel
                 self._full_niw_range = False
                 self.update_original_shape()
-                if other_full_niw_range:
-                    other = other.to_full_niw_range()
                 self._revert_frequency_dimensions_after_operation(other, other_extended, False)
                 return self
 
@@ -1440,11 +1433,6 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
                 self.has_compressed_q_dimension,
                 self.frequency_notation,
             )
-
-            if self_full_niw_range:
-                self.to_full_niw_range()
-            if other_full_niw_range:
-                other = other.to_full_niw_range()
 
             other = self._revert_frequency_dimensions_after_operation(other, other_extended, self_extended)
             return result
@@ -1464,8 +1452,6 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
             self.channel = channel
             self._full_niw_range = False
             self.update_original_shape()
-            if other_full_niw_range:
-                other = other.to_full_niw_range()
             self._revert_frequency_dimensions_after_operation(other, other_extended, False)
             return self
 
@@ -1481,11 +1467,6 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
             self.frequency_notation,
         )
 
-        if self_full_niw_range:
-            self.to_full_niw_range()
-        if other_full_niw_range:
-            other = other.to_full_niw_range()
-
         other = self._revert_frequency_dimensions_after_operation(other, other_extended, self_extended)
         return result
 
@@ -1493,8 +1474,9 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         """
         Subtracts a FourPoint, LocalFourPoint, Interaction or LocalInteraction object (or a numpy array, float, int
         or complex number) from this one. How the vertices are subtracted depends on their frequency and momentum
-        dimensions. Operands with different niw ranges are first brought to the half niw range, and the result stays
-        in the half niw range to save memory.
+        dimensions. Full-range operands are read through views of their half niw range and are left unchanged
+        (``copy=False`` converts ``self`` to the half niw range in place); the result stays in the half niw range to
+        save memory.
 
         :param other: A :class:`FourPoint`, :class:`LocalFourPoint`, :class:`Interaction`, :class:`LocalInteraction`,
             numpy array, or number.
@@ -1513,7 +1495,7 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         it forms :math:`\sum_{ab} A^{\mathrm{q}\nu}_{12ab} \, B^{\mathrm{q}\nu'}_{ba34} =
         C^{\mathrm{q}\nu\nu'}_{1234}`, contracting the inner orbitals while keeping both fermionic frequencies as
         separate axes. This product builds the full vertex, see Eq. (3.139) in my thesis. Returns the object in the
-        half niw range.
+        half niw range; full-range operands are read through views of their half niw range and are left unchanged.
 
         :param other: A number, numpy array, or :class:`FourPoint`.
         :return: A new :class:`FourPoint` (in the half niw range for the four-point case).
@@ -1531,18 +1513,8 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         if self.num_vn_dimensions != 1 or other.num_vn_dimensions != 1:
             raise ValueError("Both objects must have only one fermionic frequency dimension.")
 
-        is_self_full_niw_range = self.full_niw_range
-        is_other_full_niw_range = other.full_niw_range
-
-        self.to_half_niw_range()
-        other = other.to_half_niw_range()
-        result_mat = self.times("qabcdwv,qdcefwp->qabefwvp", other)
-
-        if is_self_full_niw_range:
-            self.to_full_niw_range()
-        if is_other_full_niw_range:
-            other = other.to_full_niw_range()
-
+        # full-range operands are read through views of their w >= 0 halves, so they are neither changed nor rebuilt
+        result_mat = self._half_niw_view().times("qabcdwv,qdcefwp->qabefwvp", other._half_niw_view())
         return FourPoint(result_mat, self.channel, self.nq, 1, 2, False, True, True, self.frequency_notation)
 
     def matmul(self, other, left_hand_side: bool = True, copy: bool = True, per_wn: bool = False) -> "FourPoint":
@@ -1551,7 +1523,8 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         the product is wired depends on the frequency and momentum dimensions of the two operands. einsum is
         essential for memory here: a plain matrix multiplication in compound index space would build large
         intermediates whenever one of the operands has fewer than two fermionic frequency dimensions. The result
-        comes back in half its niw range to save memory.
+        comes back in half its niw range to save memory. Full-range operands are read through views of their half niw
+        range and are left unchanged (``copy=False`` converts ``self`` to the half niw range in place).
 
         :param other: A :class:`FourPoint`, :class:`LocalFourPoint`, :class:`Interaction`, or :class:`LocalInteraction`.
             Local operands are broadcast over the momentum axis.
@@ -1620,6 +1593,12 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
 
         is_local = not isinstance(other, FourPoint)
 
+        # full-range operands are read through views of their w >= 0 halves, so they are neither changed nor rebuilt
+        half = self._half_niw_view()
+        if copy and half is not self:
+            return half.matmul(other, left_hand_side, copy, per_wn)
+        other = other._half_niw_view()
+
         if self.num_vn_dimensions in (0, 1) or other.num_vn_dimensions in (0, 1):
             # special case if either object lacks two fermionic frequency dimensions: straightforward contraction saves
             # memory (no need to add fermionic dimensions to artificially create compound indices)
@@ -1630,7 +1609,6 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
                 other = other.compress_q_dimension()
 
             self.to_half_niw_range()
-            other.to_half_niw_range()
 
             suffix_other, suffix_result, suffix_self = self._get_frequency_suffixes_for_matmul(other, left_hand_side)
 
@@ -1669,11 +1647,8 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         if not copy:
             raise ValueError("An in-place product (copy=False) must have the shape of the object it is written to.")
 
-        is_self_full_niw_range = self.full_niw_range
-        is_other_full_niw_range = other.full_niw_range
-
-        self.to_half_niw_range().to_compound_indices()
-        other = other.to_half_niw_range().to_compound_indices()
+        self.to_compound_indices()
+        other = other.to_compound_indices()
         # for __matmul__ self needs to be the LHS object, for __rmatmul__ self needs to be the RHS object
         new_mat = (
             np.matmul(self.mat, other.mat[None, ...] if is_local else other.mat)
@@ -1682,11 +1657,7 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         )
 
         self.to_full_indices()
-        if is_self_full_niw_range:
-            self.to_full_niw_range()
         other = other.to_full_indices()
-        if is_other_full_niw_range:
-            other = other.to_full_niw_range()
 
         return FourPoint(
             new_mat,
