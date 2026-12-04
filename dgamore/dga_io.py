@@ -172,8 +172,8 @@ def load_from_dmft_file_and_update_config() -> (
                 f"for atom {i+1}."
             )
 
-        # the (v, v') symmetrization is always applied: TR + inversion symmetry makes the right three-leg vertex the
-        # first-freq-summed transpose of the left, so both vrg legs follow from one gchi_aux_sum (see nonlocal_sde.py)
+        # the (v, v') symmetrization is always applied: it averages G2 with its time-reversal partner, which requires
+        # real hoppings; the double-counting kernel reads its summed frequency off the stored first axis through it
         g2_dens_per_ineq[i] = g2_dens_per_ineq[i].symmetrize_v_vp()
         g2_magn_per_ineq[i] = g2_magn_per_ineq[i].symmetrize_v_vp()
         config.logger.info(f"Symmetrized G2 with respect to v and v' for atom {i+1}.")
