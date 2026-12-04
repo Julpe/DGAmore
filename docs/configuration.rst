@@ -491,12 +491,12 @@ This section specifies the DMFT result files and the structure of the vertex.
 Currently only w2dynamics output is supported, though support for further DMFT solvers is planned. The result files
 are expected in the folder given by ``input_path``, with ``fname_1p`` and ``fname_2p`` naming the one- and
 two-particle results. The two-particle Green's function is always symmetrized under the exchange of its two
-fermionic frequencies :math:`(\nu, \nu')` on load: this is the time-reversal-plus-inversion symmetry that makes the
-right three-leg vertex the first-frequency-summed transpose of the left one, so both are obtained from a single
-summed ladder susceptibility. The same symmetry lets the double-counting kernel of the Schwinger-Dyson equation
-read its summed (second) frequency argument off the stored first axis of the local vertex. That kernel subtracts
-the local part of the transversal ladder term, :math:`\tfrac12(F_{\mathrm{d}} + 3F_{\mathrm{m}})` (see
-:func:`dgamore.local_sde.double_counting_vertex`), paired with the density form of the local equation.
+fermionic frequencies :math:`(\nu, \nu')` on load, averaging :math:`G_{1234}(\nu, \nu', \omega)` with its
+time-reversal partner :math:`G_{4321}(\nu', \nu, \omega)`. This requires real hoppings;
+with complex hoppings the averaging changes the input. The same symmetry lets the double-counting kernel of the
+Schwinger-Dyson equation read its summed (second) frequency argument off the stored first axis of the local vertex.
+That kernel subtracts the local part of the transversal ladder term, :math:`\tfrac12(F_{\mathrm{d}} + 3F_{\mathrm{m}})`
+(see :func:`dgamore.local_sde.double_counting_vertex`), paired with the density form of the local equation.
 
 The ``symmetrize_orbitals`` field allows the local DMFT quantities, namely the self-energy and the one- and
 two-particle Green's functions, to be symmetrized over orbitals, which is well defined because these quantities are
