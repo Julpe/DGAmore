@@ -1381,10 +1381,11 @@ def _build_shared_vertex_window(
     Puts one channel's pairing vertex, in matmul layout, into a single MPI shared-memory window of its node. The
     node root holds the gathered irreducible-BZ vertex on entry and publishes it through a temporary node-shared
     window; every rank of the node then builds its share of the full-BZ matmul layout straight into the vertex
-    window, one column block at a time (one fermionic frequency :math:`\nu` and a range of :math:`\nu'` columns,
-    sized by :data:`~dgamore.memory_estimator.TEAM_BUILD_CHUNK_BYTES`): each block runs through the same
-    :class:`FourPoint` chain as the single-rank build (map to the full BZ, Fourier transform over the momenta,
-    reorder the legs ``abcd->badc``) and is written scaled by the kernel prefactor. Every step acts on each column
+    window, one column block at a time (one output frequency, the stored second frequency :math:`\nu'`, and a range
+    of stored first frequencies :math:`\nu` as input columns, sized by
+    :data:`~dgamore.memory_estimator.TEAM_BUILD_CHUNK_BYTES`): each block runs through the same :class:`FourPoint`
+    chain as the single-rank build (map to the full BZ, Fourier transform over the momenta, reorder the legs
+    ``abcd->badc``) and is written scaled by the kernel prefactor. Every step acts on each column
     independently, so the window equals the layout the single-rank solve builds bit for bit. With ``wedge_points``
     only the rows of those real-space points are kept (the star representatives of :func:`_wedge_orbits`). The
     node holds the windows, the irreducible source and one block per rank; the vertex is **consumed** on the node
@@ -1409,6 +1410,8 @@ def _build_shared_vertex_window(
         node_comm.Barrier()
 
     nb, nv, npp = irr_shape[1], irr_shape[-2], irr_shape[-1]
+    if nv != npp:
+        raise ValueError(f"The pairing vertex needs a square pp frequency box, got {nv} x {npp}.")
     rows, cols = nb * nb * nv, nb * nb * npp
     shape = tuple(k_grid.nk) + (rows, cols) if wedge_points is None else (len(wedge_points), rows, cols)
     gamma_mm, win = mpi_utils.allocate_node_shared_array(node_comm, shape, dtype)
@@ -1418,7 +1421,7 @@ def _build_shared_vertex_window(
     for i in np.array_split(np.arange(len(chunks)), size)[rank]:
         v, p0, p1 = chunks[i]
         block = FourPoint(
-            irr[..., v, p0:p1], gamma_r_pp.channel, k_grid.nk, 0, 1, False, True, True, FrequencyNotation.PP
+            irr[..., p0:p1, v], gamma_r_pp.channel, k_grid.nk, 0, 1, False, True, True, FrequencyNotation.PP
         )
         block = block.map_to_full_bz(k_grid, k_grid.nk).decompress_q_dimension().fft(False)
         block = block.permute_orbitals("abcd->badc", False).mat.reshape(-1, nb, nb, nb, nb, p1 - p0)
@@ -1817,12 +1820,12 @@ def _build_distributed_window(
     window per node holding that node's rows (see :func:`_window_rows`), without the vertex ever gathered on one
     rank. The momentum-distributed irreducible vertex is transposed (:func:`~dgamore.mpi_utils.transpose_columns`) so
     that the first ``layout.builders`` ranks of every node hold every irreducible momentum of their column blocks
-    (one fermionic frequency :math:`\nu` and a range of :math:`\nu'` columns, sized by
-    :func:`~dgamore.memory_estimator.team_build_columns`). In rounds of one block per builder, every block runs
-    through the chain of :func:`_build_shared_vertex_window` (map to the full BZ, Fourier transform over the momenta,
-    reorder the legs ``abcd->badc``), its rows of every node travel to one rank of that node, and that rank writes
-    them scaled into the window. Every element is formed by the same operations as in the single-node window. The
-    vertex is **consumed** on every rank.
+    (one output frequency, the stored second frequency :math:`\nu'`, and a range of stored first frequencies
+    :math:`\nu` as input columns, sized by :func:`~dgamore.memory_estimator.team_build_columns`). In rounds of one
+    block per builder, every block runs through the chain of :func:`_build_shared_vertex_window` (map to the full BZ,
+    Fourier transform over the momenta, reorder the legs ``abcd->badc``), its rows of every node travel to one rank of
+    that node, and that rank writes them scaled into the window. Every element is formed by the same operations as in
+    the single-node window. The vertex is **consumed** on every rank.
 
     :param gamma_r_pp: This rank's irreducible momenta of the channel's pairing vertex (compressed momentum axis).
     :param mpi_dist: MPI distributor over the irreducible BZ q-points (see :class:`MpiDistributor`).
@@ -1835,6 +1838,8 @@ def _build_distributed_window(
     rank, node = comm.rank, _node_index(layout, comm.rank)
     channel, nb, dtype = gamma_r_pp.channel, gamma_r_pp.n_bands, gamma_r_pp.mat.dtype
     nv, npp = gamma_r_pp.current_shape[-2], gamma_r_pp.current_shape[-1]
+    if nv != npp:
+        raise ValueError(f"The pairing vertex needs a square pp frequency box, got {nv} x {npp}.")
     rows = _window_rows(layout, node)
     gamma_mm, win = mpi_utils.allocate_node_shared_array(node_comm, (len(rows), nb * nb * nv, nb * nb * npp), dtype)
     target = gamma_mm.reshape(-1, nb, nb, nv, nb, nb, npp)
@@ -1848,7 +1853,7 @@ def _build_distributed_window(
         spans = [chunks[i] for i in owned.get(r, [])]
         v_idx = [v for v, p0, p1 in spans for _ in range(p0, p1)]
         p_idx = [p for _, p0, p1 in spans for p in range(p0, p1)]
-        cols_of.append(np.array([v_idx, p_idx], dtype=int).reshape(2, -1))
+        cols_of.append(np.array([p_idx, v_idx], dtype=int).reshape(2, -1))
     received = mpi_utils.transpose_columns(gamma_r_pp.mat, mpi_dist, cols_of)
     gamma_r_pp.free()
     mine = owned.get(rank, [])
@@ -2732,11 +2737,12 @@ def solve_eliashberg_lanczos(
     )
 
     chi0_mm = _chi0_to_matmul_layout(gchi0_q0_pp.mat)
-    # The pairing vertex arrives in w2dynamics G2 leg order (c cdag c cdag), whereas _apply_gamma_pp expects the
-    # TRIQS order (cdag c cdag c), see https://triqs.github.io/tprf/latest/theory/eliashberg.html
+    # legs 2, 4 of the stored vertex (w2dynamics order c cdag c cdag) are the gap's output legs and carry its second
+    # frequency: abcd->badc plus the frequency swap give _apply_gamma_pp's rows (a, b, output frequency)
     # the kernel prefactor is folded into the persistent vertex once: both matvec terms inherit it by linearity, so
     # the per-matvec full-gap multiply is dropped.
-    gamma_mm = _gamma_to_matmul_layout(gamma_r_pp.permute_orbitals("abcd->badc", False).mat, scale=norm)
+    gamma_r_pp.permute_orbitals("abcd->badc", False).swap_fermionic_frequency_axes(False)
+    gamma_mm = _gamma_to_matmul_layout(gamma_r_pp.mat, scale=norm)
     gamma_r_pp.free()
     resident_gb = psutil.Process().memory_info().rss / 1024**3
     logger.info(

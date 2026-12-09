@@ -629,6 +629,13 @@ def chain_without_inversion_hk(nk: int) -> np.ndarray:
     return (np.array([[0.2, 0.15], [0.15, -0.1]]) + hop * phase + hop.T * phase.conj())[:, None, None]
 
 
+def real_chain_hk(nk: int) -> np.ndarray:
+    """H(k) [kx, 1, 1, o, o] of a two-orbital chain with symmetric inter-orbital hopping: real, H(-k) = H(k)."""
+    hop = np.array([[-1.0, 0.2], [0.2, -0.6]])
+    phase = np.exp(2j * np.pi * np.arange(nk) / nk)[:, None, None]
+    return (np.array([[0.2, 0.15], [0.15, -0.1]]) + hop * phase + hop.T * phase.conj())[:, None, None]
+
+
 def bilayer_chain_hk(nk: int) -> np.ndarray:
     """H(k) [kx, 1, 1, o, o] of two layers of one orbital on a chain whose interlayer hopping reaches into the next
     cell: complex, H(-k) = H(k)^* != H(k), and inversion swaps the layers, H(-k) = S H(k) S."""
@@ -656,10 +663,12 @@ def site_lattice_hk(nk: tuple[int, int, int], positions, onsite, hopping) -> np.
     return hk
 
 
-def chain_without_inversion_green(nk: int, beta: float, mu: float, niv: int) -> np.ndarray:
-    """G(k, i nu) = (i nu + mu - H(k))^-1 [kx, 1, 1, o, o, v] on 2 niv frequencies of the chain of
-    :func:`chain_without_inversion_hk`."""
-    hk = chain_without_inversion_hk(nk)[:, 0, 0]
+def chain_without_inversion_green(
+    nk: int, beta: float, mu: float, niv: int, hk_builder=chain_without_inversion_hk
+) -> np.ndarray:
+    """G(k, i nu) = (i nu + mu - H(k))^-1 [kx, 1, 1, o, o, v] on 2 niv frequencies of the two-orbital chain that
+    ``hk_builder`` returns (default :func:`chain_without_inversion_hk`)."""
+    hk = hk_builder(nk)[:, 0, 0]
     nu = (2 * np.arange(-niv, niv) + 1) * np.pi / beta
     g = np.linalg.inv((1j * nu[:, None, None, None] + mu) * np.eye(2) - hk[None])  # [v, k, o, o]
     return g.transpose(1, 2, 3, 0)[:, None, None]
