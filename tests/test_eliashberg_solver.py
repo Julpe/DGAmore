@@ -74,6 +74,7 @@ from tests.conftest import (
     general_su2_u,
     graser_bubble,
     graser_spin_charge_u,
+    real_chain_hk,
     run_parallel,
     site_lattice_hk,
 )
@@ -944,7 +945,8 @@ def _single_rank_matmul_layout(gamma, norm):
     """Prepares the pairing vertex the way the single-rank solve does and returns its scaled matmul layout."""
     k_grid = config.lattice.k_grid
     prepared = deepcopy(gamma).map_to_full_bz(k_grid, k_grid.nk).decompress_q_dimension().fft(False)
-    layout = _gamma_to_matmul_layout(prepared.permute_orbitals("abcd->badc", False).mat)
+    prepared.permute_orbitals("abcd->badc", False).swap_fermionic_frequency_axes(False)
+    layout = _gamma_to_matmul_layout(prepared.mat)
     layout *= norm
     return layout
 
@@ -2970,11 +2972,13 @@ def test_solve_eliashberg_lanczos_both_projects_matvec_and_v0_into_each_sector(m
             assert np.allclose(_at_minus_k(g), eps_p * g, atol=1e-5)
 
 
-def _densify_pairing_kernel(monkeypatch, gamma_arr: np.ndarray, chi0_arr: np.ndarray, nq: tuple, channel) -> np.ndarray:
+def _densify_pairing_kernel(
+    monkeypatch, gamma_arr: np.ndarray, chi0_arr: np.ndarray, nq: tuple, channel, beta: float = 10.0
+) -> np.ndarray:
     """Densifies the unprojected pairing-kernel matvec by intercepting eigsh and hitting every basis column."""
     config.lattice.nk = nq
     config.lattice.k_grid = bz.KGrid(nq, symmetries=[])
-    config.sys.beta = 10.0
+    config.sys.beta = beta
     config.eliashberg.n_eig = 1
     config.eliashberg.epsilon = 1e-10
     config.eliashberg.symmetry = "random"
@@ -3054,7 +3058,7 @@ def test_pairing_kernel_is_the_direct_term_plus_its_exchange_for_any_vertex(monk
     direct = np.zeros((nq_tot, o, o, n2, nq_tot, o, o, n2), complex)
     for ik, jk in np.ndindex(nq_tot, nq_tot):
         q = np.ravel_multi_index(tuple(np.mod(k[ik] - k[jk], nq)), nq)
-        direct[ik, :, :, :, jk] = np.einsum("cadbvp,cdefp->abvefp", gamma[q], chi0[flat[jk]])
+        direct[ik, :, :, :, jk] = np.einsum("cadbpv,cdefp->abvefp", gamma[q], chi0[flat[jk]])
     direct = direct.reshape(kernel.shape) * 0.5 / (nq_tot * config.sys.beta)
     idx = np.arange(len(kernel)).reshape(nq_tot, o, o, n2)
     exchange = np.zeros(kernel.shape)
@@ -4254,9 +4258,11 @@ def test_rpa_local_pairing_term_is_the_ladder_one_at_the_bare_local_vertex(monke
 def _graser_gap_kernel(g: np.ndarray, niv: int, niv_pp: int, sign: int, u_s: np.ndarray, u_c: np.ndarray) -> np.ndarray:
     """Graser's linearized gap equation in Matsubara form on a chain, Delta'_st(k, nu) = -T/N sum Gamma^{pq}_{st}(k, nu;
     k', nu') G_pa(k', nu') G_qb(-k', -nu') Delta_ab(k', nu') (s at k), with Gamma^{pq}_{st} = M^{tq}_{ps} at the
-    transfer (k' - k, nu' - nu) exchange-symmetrized with sign (eq. 29): M is the bracket of eq. 25, 3/2 U^s chi_1 U^s -
+    transfer (k' - k, nu - nu') exchange-symmetrized with sign (eq. 29): M is the bracket of eq. 25, 3/2 U^s chi_1 U^s -
     1/2 U^c chi_0 U^c + (U^s + U^c)/2, for the singlet and -1/2 U^s chi_1 U^s - 1/2 U^c chi_0 U^c + (U^s + U^c)/2
-    (Takimoto et al., Phys. Rev. B 69, 104504 (2004)) for the triplet. Returned in DGAmore's gap layout (a at -k)."""
+    (Takimoto et al., Phys. Rev. B 69, 104504 (2004)) for the triplet. Under time reversal, M^T(q, w) = M(-q, w), this
+    equals the bracket read as M^{ps}_{tq} at the four-momentum transfer (k - k', nu - nu'). Returned in DGAmore's gap
+    layout (a at -k)."""
     nk, no, n2 = g.shape[0], g.shape[3], 2 * niv_pp
     s, c = u_s.reshape(no * no, no * no), u_c.reshape(no * no, no * no)
     eye = np.eye(no * no)
@@ -4272,8 +4278,8 @@ def _graser_gap_kernel(g: np.ndarray, niv: int, niv_pp: int, sign: int, u_s: np.
     nus, norm = np.arange(-niv_pp, niv_pp), -1.0 / (config.sys.beta * nk)
     kernel = np.zeros((nk, no, no, n2, nk, no, no, n2), complex)
     for ik, jk, iv, jv in np.ndindex(nk, nk, n2, n2):
-        direct = np.einsum("tqps->pqst", bracket(jk - ik, nus[jv] - nus[iv]))
-        crossed = np.einsum("tpqs->pqst", bracket(-jk - ik, -(nus[iv] + nus[jv] + 1)))
+        direct = np.einsum("tqps->pqst", bracket(jk - ik, nus[iv] - nus[jv]))
+        crossed = np.einsum("tpqs->pqst", bracket(-jk - ik, nus[iv] + nus[jv] + 1))
         gamma = 0.5 * (direct + sign * crossed)
         g_k, g_minus_k = g_pp[jk, ..., jv], g_pp[-jk % nk, ..., n2 - 1 - jv]
         kernel[ik, :, :, iv, jk, :, :, jv] = norm * np.einsum("pqst,pa,qb->stab", gamma, g_k, g_minus_k)
@@ -4281,15 +4287,21 @@ def _graser_gap_kernel(g: np.ndarray, niv: int, niv_pp: int, sign: int, u_s: np.
     return kernel.reshape(perm.size, perm.size)[np.ix_(perm, perm)]
 
 
+@pytest.mark.parametrize("hk_builder", [chain_without_inversion_hk, real_chain_hk])
 @pytest.mark.parametrize("channel", [SpinChannel.SING, SpinChannel.TRIP])
-def test_rpa_pairing_vertices_of_kanamori_orbitals_give_the_graser_gap_equation(setup, monkeypatch, channel):
-    """The exchange-symmetrized RPA kernel of a two-orbital chain is Graser's gap kernel (NJP 11, 025016, eq. 25)."""
+def test_rpa_pairing_vertices_of_kanamori_orbitals_give_the_graser_gap_equation(
+    setup, monkeypatch, channel, hk_builder
+):
+    """On the Pauli-allowed gaps the solver's pairing-kernel matvec with the RPA vertex of a two-orbital chain is
+    Graser's gap kernel (NJP 11, 025016, eq. 25), for a complex H(k) without inversion and for a real H(k) = H(-k) with
+    inter-orbital hopping. The solver applies the exchange E after the vertex, (1 + E) D, Graser before it (eq. 29): the
+    two agree on the allowed gaps P = (1 + E) / 2 and differ elsewhere by box truncation."""
     monkeypatch.setattr(n_point_base, "DTYPE", np.complex128)
     nk, no, niv, mu = 4, 2, 8, 0.15
     sign = 1 if channel == SpinChannel.SING else -1
     config.lattice.nk, config.lattice.k_grid = (nk, 1, 1), bz.KGrid((nk, 1, 1), symmetries=[])
     beta, niw = config.sys.beta, config.box.niw_core
-    g = chain_without_inversion_green(nk, beta, mu, niv + niw)
+    g = chain_without_inversion_green(nk, beta, mu, niv + niw, hk_builder)
     giwk = GreensFunction(g.copy(), calc_filling=False, nk=(nk, 1, 1), beta=beta)
     q_list = config.lattice.k_grid.get_irrq_list()
     bubble = BubbleGenerator.create_generalized_chi0_q_loop(giwk, niw, niv, q_list, config.lattice.k_grid, beta)
@@ -4305,16 +4317,14 @@ def test_rpa_pairing_vertices_of_kanamori_orbitals_give_the_graser_gap_equation(
     chi0_pp = BubbleGenerator.create_generalized_chi0_q_pp_w0(giwk, niv_pp, config.lattice.k_grid).mat
 
     gamma = (sing if sign == 1 else trip).reshape((nk,) + (no,) * 4 + (n2, n2))
-    direct = np.zeros((nk, no, no, n2, nk, no, no, n2), complex)
-    for ik, jk in np.ndindex(nk, nk):
-        direct[ik, :, :, :, jk] = np.einsum("cadbvp,cdefp->abvefp", gamma[(ik - jk) % nk], chi0_pp[jk])
-    direct = direct.reshape(nk * no * no * n2, -1) * 0.5 / (nk * beta)
-    idx = np.arange(direct.shape[0]).reshape(nk, no, no, n2)
-    exchange = np.zeros(direct.shape)
-    exchange[idx.reshape(-1), idx[-np.arange(nk) % nk].swapaxes(1, 2)[..., ::-1].reshape(-1)] = sign
 
+    kernel = _densify_pairing_kernel(monkeypatch, gamma, chi0_pp, (nk, 1, 1), channel, beta=beta)
     graser = _graser_gap_kernel(g, niv, niv_pp, sign, *graser_spin_charge_u(no, 2.0, 1.3, 0.35, 0.25))
-    assert np.allclose(direct @ (np.eye(len(exchange)) + exchange), graser, atol=1e-10 * np.abs(graser).max())
+    idx = np.arange(len(kernel)).reshape(nk, no, no, n2)
+    allowed = 0.5 * np.eye(len(kernel))
+    allowed[idx.reshape(-1), idx[-np.arange(nk) % nk].swapaxes(1, 2)[..., ::-1].reshape(-1)] += 0.5 * sign
+    expected = allowed @ graser @ allowed
+    assert np.allclose(allowed @ kernel @ allowed, expected, atol=1e-10 * np.abs(expected).max())
 
 
 def _random_pairing_vertex_and_bubble(nq, o, niv_pp, seed):
