@@ -2363,7 +2363,7 @@ def calculate_self_energy_q(
     annealer = LambdaAnnealer() if config.stabilization.use_lambda_annealing else None
     # the pole ratio watches the density Bethe-Salpeter slices, which the bare-vertex modes do not solve
     pole_vertex = first_frequency_local_vertex() if comm.rank == 0 and not config.misc.bare_vertex else None
-    # one dict for the whole run warm-starts every channel's search from the previous iteration's lambda
+    # one dict for the whole run keeps every channel's last sum-rule root as its no-root fallback
     lambda_previous = None
     if config.stabilization.use_lambda_correction and not config.lambda_correction.perform_lambda_correction:
         lambda_previous = {}
