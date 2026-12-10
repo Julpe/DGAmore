@@ -122,8 +122,8 @@ class SelfConsistencyConfig:
     :ivar str previous_sc_path: Path to a previous self-consistency run to resume from (empty to start fresh).
     :ivar bool use_interpolated_sigma: Whether to resume from the interpolated rather than the raw self-energy.
     :ivar bool save_sigma_iterates: Whether to keep every per-iteration self-energy on disk. If False, the loop deletes
-        the iterates older than the last ``mixing_history_length + 1`` iterations as it goes and, after the loop, all
-        but the last iteration's.
+        the iterates older than the last ``mixing_history_length + 1`` iterations as it goes and, once
+        ``sigma_dga.npy`` is written after the loop, all of them and their emptied subfolder.
     :ivar str sigma_iterates_subfolder_name: Subfolder name (under the output path) for the per-iteration
         self-energies the loop writes; the resolved directory is :attr:`OutputConfig.sigma_iterates_path`.
     """

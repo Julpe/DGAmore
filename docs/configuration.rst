@@ -173,7 +173,8 @@ the new residual and stall at the old solution. Enabling ``use_interpolated_sigm
 interpolated self-energy of the previous run, with the interpolation itself configured in the
 :ref:`self-energy interpolation section <self-energy-interpolation>`. Setting ``save_sigma_iterates`` to ``False``
 saves disk space: during the loop only the files of the last ``mixing_history_length + 1`` iterations stay in
-``Sigma_Iterates``, and after the loop only those of the last iteration, which is all a resumed run reads.
+``Sigma_Iterates``, and once the final self-energy is written to ``sigma_dga.npy`` after the loop, the iterates and
+the emptied subfolder are deleted; a resumed run then reads ``sigma_dga.npy``.
 
 .. _stabilization:
 
