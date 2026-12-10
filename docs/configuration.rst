@@ -98,8 +98,9 @@ lattice vectors in its lattice-vector basis, so the two files have to match. Row
 e^{i\mathbf{q}\cdot\mathbf{R}} V(\mathbf{R})`. The orbital slots of the **file** follow the w2dynamics convention
 :math:`C_{ijkl}` (pairs :math:`(i,k)` and :math:`(j,l)`): the intra-orbital :math:`U` sits at ``a a a a``, the
 inter-orbital density-density :math:`U'` at ``a b a b``, Hund's :math:`J` at ``a b b a`` and the pair hopping at
-``a a b b``; a density-density interaction between orbital ``a`` at ``R`` and orbital ``b`` at the origin therefore
-goes to ``a b a b`` as well. Internally the tensor is stored in the layout of the equations,
+``a a b b``; a density-density interaction between orbital ``a`` at the origin and orbital ``b`` at ``R`` therefore
+goes to ``a b a b`` as well, the orientation of a hopping row ``R m n``, which couples ``m`` at the origin to ``n`` at
+``R``. Internally the tensor is stored in the layout of the equations,
 :math:`U_{1234} c^{\dagger}_1 c_2 c^{\dagger}_3 c_4` (:math:`U'` at ``a a b b``): the reader swaps the middle two
 orbital indices, so file and equations never need to be reconciled by hand. The example below describes two orbitals
 with :math:`U = 3.2` eV, :math:`J = 0.4` eV and :math:`U' = U - 2J`, plus a density-density tail :math:`V(\mathbf{R}) =

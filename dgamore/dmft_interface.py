@@ -361,9 +361,10 @@ class W2dynInterface(DMFTInterface):
         return SelfEnergy(siw, estimate_niv_core=True, beta=config.sys.beta) + siw_dc
 
     def get_g2iw(self, channel: SpinChannel, ineq: int = 1) -> LocalFourPoint:
-        """
+        r"""
         Reads the two-particle Green's function from the w2dynamics 2-particle file, assembling the orbital/frequency
-        array from the per-bosonic-frequency, per-orbital-component groups.
+        array from the per-bosonic-frequency, per-orbital-component groups. Every stored block is
+        :math:`G^{(2);\omega\nu\nu'}_{1234}` with :math:`\nu` on its first and :math:`\nu'` on its second axis.
 
         :param channel: The spin channel of the two-particle quantity (density or magnetic).
         :param ineq: The index of the inequivalent atom (for multi-site DMFT).
@@ -390,8 +391,7 @@ class W2dynInterface(DMFTInterface):
             wn_group_string = f"{channel_group_string}/{wn:05}"
             for ind in self.file_2p[wn_group_string].keys():
                 bands = sym.index2component_band(n_bands, 4, int(ind))
-                val = self.file_2p[f"{wn_group_string}/{ind}/value"][()].T
-                g2[bands[0], bands[1], bands[2], bands[3], wn, ...] = val
+                g2[bands[0], bands[1], bands[2], bands[3], wn, ...] = self.file_2p[f"{wn_group_string}/{ind}/value"][()]
 
         return LocalFourPoint(g2, channel)
 
@@ -444,9 +444,14 @@ class W2dynInterface(DMFTInterface):
 
     def __enter__(self):
         """
-        Context-manager entry; opens the w2dynamics output files (see :meth:`_open`).
+        Context-manager entry; ``__init__`` already opened the w2dynamics output files, so they are reopened (see
+        :meth:`_open`) only after an earlier exit closed them.
+
+        :return: The interface itself.
         """
-        self._open()
+        if not (self.file_1p and self.file_2p):
+            self._open()
+        return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """

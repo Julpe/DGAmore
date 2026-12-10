@@ -1063,7 +1063,7 @@ class LocalFourPoint(LocalNPoint, IHaveChannel):
         copy = self._clone_without_mat()
         # Allocate the padded array once and broadcast-fill the shell with ``u`` instead of materializing a full
         # tiled copy; then write the core region from ``self.mat`` (which is left untouched).
-        urange_mat = np.empty(self.current_shape[:4] + (2 * self.niw + 1, 2 * niv_pad, 2 * niv_pad), dtype=DTYPE)
+        urange_mat = np.empty(self.current_shape[:5] + (2 * niv_pad, 2 * niv_pad), dtype=DTYPE)
         urange_mat[...] = u.mat[..., None, None, None]
         niv_diff = niv_pad - self.niv
         urange_mat[..., niv_diff : niv_diff + 2 * self.niv, niv_diff : niv_diff + 2 * self.niv] = self.mat
@@ -1146,7 +1146,8 @@ class LocalFourPoint(LocalNPoint, IHaveChannel):
         frequency_notation: FrequencyNotation = FrequencyNotation.PH,
     ) -> "LocalFourPoint":
         r"""
-        Creates a :class:`LocalFourPoint` that is the identity in compound-index (matrix) space.
+        Creates a :class:`LocalFourPoint` that is the identity in compound-index (matrix) space, on
+        :math:`2 n_\omega + 1` bosonic frequencies in the full range and :math:`n_\omega + 1` in the half range.
 
         :param n_bands: Number of orbitals/bands per orbital axis.
         :param niw: Number of positive bosonic frequencies.
@@ -1159,10 +1160,11 @@ class LocalFourPoint(LocalNPoint, IHaveChannel):
         """
         if num_vn_dimensions not in (1, 2):
             raise ValueError("Invalid number of fermionic frequency dimensions.")
-        full_shape = (n_bands,) * 4 + (2 * niw + 1,) + (2 * niv,) * num_vn_dimensions
+        n_w = 2 * niw + 1 if full_niw_range else niw + 1
+        full_shape = (n_bands,) * 4 + (n_w,) + (2 * niv,) * num_vn_dimensions
         if num_vn_dimensions == 1:
             # no fermionic structure is left on one axis: unravel the [w, x1, x2] eye and repeat it over v
-            eye = np.tile(np.eye(n_bands**2, dtype=DTYPE)[None], (2 * niw + 1, 1, 1))
+            eye = np.tile(np.eye(n_bands**2, dtype=DTYPE)[None], (n_w, 1, 1))
             ident = LocalFourPoint(
                 eye, num_vn_dimensions=0, full_niw_range=full_niw_range, frequency_notation=frequency_notation
             )
@@ -1171,7 +1173,7 @@ class LocalFourPoint(LocalNPoint, IHaveChannel):
                 mat, num_vn_dimensions=1, full_niw_range=full_niw_range, frequency_notation=frequency_notation
             )
         compound_index_size = 2 * niv * n_bands**2
-        mat = np.tile(np.eye(compound_index_size, dtype=DTYPE)[None, ...], (2 * niw + 1, 1, 1))
+        mat = np.tile(np.eye(compound_index_size, dtype=DTYPE)[None, ...], (n_w, 1, 1))
 
         return LocalFourPoint(
             mat,

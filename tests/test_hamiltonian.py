@@ -543,6 +543,30 @@ def test_read_umatrix_raises_on_a_duplicate_tensor_element(tmp_path):
         Hamiltonian().read_umatrix(str(path))
 
 
+def test_read_hr_w2k_stores_row_r_m_n_like_the_hopping_builder_and_survives_a_round_trip(tmp_path):
+    """A wannier90 row "R m n" (<m,0|H|n,R>) gives the e(k) of HoppingElement(R, [m, n]), also after write and read."""
+    hops = {((1, 0, 0), 1, 2): 1.0, ((-1, 0, 0), 2, 1): 1.0, ((0, 1, 0), 1, 2): 0.3, ((0, -1, 0), 2, 1): 0.3}
+    r_vecs = sorted({r for r, _, _ in hops} | {(0, 0, 0)})
+    rows = [
+        f"{r[0]} {r[1]} {r[2]} {m} {n} {hops.get((r, m, n), 0).real} {hops.get((r, m, n), 0).imag}"
+        for r in r_vecs
+        for n in (1, 2)
+        for m in (1, 2)
+    ]
+    path = tmp_path / "hr.dat"
+    path.write_text(f"comment\n2\n{len(r_vecs)}\n{' '.join(['1'] * len(r_vecs))}\n" + "\n".join(rows) + "\n")
+    k_grid = KGrid(nk=(4, 4, 1), symmetries=[])
+    builder = Hamiltonian()._add_kinetic_term([HoppingElement(list(r), [m, n], v) for (r, m, n), v in hops.items()])
+    ek_ref = builder.get_ek(k_grid)
+    assert not np.allclose(ek_ref, ek_ref.swapaxes(-1, -2))
+
+    read = Hamiltonian().read_hr_w2k(str(path))
+    read.write_hr_w2k(str(tmp_path / "written.dat"))
+
+    assert np.allclose(read.get_ek(k_grid), ek_ref, rtol=0, atol=1e-12)
+    assert np.allclose(Hamiltonian().read_hr_w2k(str(tmp_path / "written.dat")).get_ek(k_grid), ek_ref, atol=1e-6)
+
+
 def test_read_write_hr_hk_files():
     """read_hr_w2k and read_hk_w2k yield matching e(k) for one- and two-band Wannier inputs."""
     folder = f"{os.path.dirname(os.path.abspath(__file__))}/test_data/hamiltonian"

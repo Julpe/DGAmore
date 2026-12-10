@@ -2315,7 +2315,7 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         """
         return FourPoint.identity(
             other.n_bands,
-            other.niw if other.full_niw_range else 2 * other.niw,
+            other.niw,
             other.niv,
             other.nq_tot,
             other.nq,

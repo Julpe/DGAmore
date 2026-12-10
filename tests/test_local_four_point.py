@@ -975,15 +975,16 @@ def test_handles_already_full_niw_range_without_modification():
 
 
 def test_identity_returns_correct_shape_for_vn_2():
-    """identity returns the correct shape for two fermionic dimensions."""
+    """identity returns the correct shape for two fermionic dimensions, niw + 1 bosonic slices in the half range."""
     obj = LocalFourPoint.identity(2, 3, 4, num_vn_dimensions=2)
-    assert obj.mat.shape == (2, 2, 2, 2, 7, 8, 8)
+    assert obj.mat.shape == (2, 2, 2, 2, 4, 8, 8) and obj.niw == 3
+    assert LocalFourPoint.identity(2, 3, 4, num_vn_dimensions=2, full_niw_range=True).mat.shape[4] == 7
 
 
 def test_identity_returns_correct_shape_for_vn_1():
-    """identity returns the correct shape for one fermionic dimension."""
+    """identity returns the correct shape for one fermionic dimension, niw + 1 bosonic slices in the half range."""
     obj = LocalFourPoint.identity(2, 3, 4, num_vn_dimensions=1)
-    assert obj.mat.shape == (2, 2, 2, 2, 7, 8)
+    assert obj.mat.shape == (2, 2, 2, 2, 4, 8) and obj.niw == 3
 
 
 def test_identity_raises_for_invalid_vn_dimensions():
@@ -1000,9 +1001,10 @@ def test_identity_matrix_is_eye_in_compound_indices():
         assert np.allclose(mat, np.eye(mat.shape[0]))
 
 
-def test_identity_like_returns_same_shape_as_other():
-    """identity_like returns the same shape as its operand."""
-    other = LocalFourPoint.identity(2, 2, 2, num_vn_dimensions=2)
+@pytest.mark.parametrize("niw", [2, 3])
+def test_identity_like_returns_same_shape_as_other(niw):
+    """identity_like returns the same shape as its operand, also on the half bosonic range with an odd niw."""
+    other = LocalFourPoint.identity(2, niw, 2, num_vn_dimensions=2)
     ident = LocalFourPoint.identity_like(other)
     assert ident.mat.shape == other.mat.shape
 
@@ -1175,15 +1177,16 @@ def test_raises_error_when_no_bosonic_dimension(num_vn_dimensions):
         obj.take_first_wn()
 
 
+@pytest.mark.parametrize("n_w, full_niw_range", [(11, True), (6, False), (5, False)])
 @pytest.mark.parametrize("niv_pad", [5, 10, 15])
-def test_pads_with_u_correctly(niv_pad):
-    """pad_with_u pads the fermionic box with the interaction tail."""
-    mat = np.random.rand(2, 2, 2, 2, 11, 8, 8)
+def test_pads_with_u_correctly(niv_pad, n_w, full_niw_range):
+    """pad_with_u pads the fermionic box with the interaction tail and keeps every bosonic slice, in both ranges."""
+    mat = np.random.rand(2, 2, 2, 2, n_w, 8, 8)
     u_mat = np.random.rand(2, 2, 2, 2)
-    obj = LocalFourPoint(mat, num_vn_dimensions=2)
+    obj = LocalFourPoint(mat, num_vn_dimensions=2, full_niw_range=full_niw_range)
     u = LocalInteraction(u_mat)
     result = obj.pad_with_u(u, niv_pad)
-    assert result.mat.shape == (2, 2, 2, 2, 11, 2 * niv_pad, 2 * niv_pad)
+    assert result.mat.shape == (2, 2, 2, 2, n_w, 2 * niv_pad, 2 * niv_pad)
     assert result.original_shape == result.mat.shape
     assert np.allclose(result.mat[..., niv_pad - 4 : niv_pad + 4, niv_pad - 4 : niv_pad + 4], mat, atol=1e-4)
 

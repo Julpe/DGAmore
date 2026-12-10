@@ -46,6 +46,7 @@ from dgamore.interaction import LocalInteraction
 from dgamore.local_four_point import LocalFourPoint
 from dgamore.n_point_base import SpinChannel
 from dgamore.self_energy import SelfEnergy
+from dgamore.symmetry_reduction import check_interaction_group
 
 logging.getLogger("matplotlib").setLevel(logging.WARNING)
 
@@ -125,6 +126,12 @@ def run_dga_routine(comm: MPI.Comm) -> int:
         ek = config.lattice.hamiltonian.get_ek(config.lattice.k_grid)
         if is_auto_symmetries(config.lattice.k_grid.symmetries):
             config.lattice.k_grid.specify_auto_symmetries(ek, orbitals=config.sys.correlated_orbitals)
+            # the group comes from H(k) alone, and every irreducible-zone object also carries U and V(q)
+            check_interaction_group(
+                config.lattice.k_grid._auto_group,
+                config.lattice.hamiltonian.get_local_u().mat,
+                config.lattice.hamiltonian.get_vq(config.lattice.k_grid).mat,
+            )
     else:
         g_dmft_per_ineq, sigma_dmft_per_ineq, g2_dens_per_ineq, g2_magn_per_ineq = None, None, None, None
 
@@ -275,7 +282,7 @@ def run_dga_routine(comm: MPI.Comm) -> int:
             if config.output.do_plotting:
                 from dgamore import plotting
 
-                for omega in [0, -10, 10] if g2_full.niw >= 10 else [0]:
+                for omega in [0, 10] if g2_full.niw >= 10 else [0]:
                     plotting.plot_nu_nup(
                         g2_full, omega=omega, name=f"G2_{channel}", output_dir=config.output.plotting_path
                     )
@@ -404,7 +411,7 @@ def run_dga_routine(comm: MPI.Comm) -> int:
                 from dgamore import plotting
 
                 gamma_plot = gamma_full.cut_niv(min(config.box.niv_core, 2 * int(config.sys.beta)))
-                for omega in [0, 10, -10] if gamma_plot.niw >= 10 else [0]:
+                for omega in [0, 10] if gamma_plot.niw >= 10 else [0]:
                     plotting.plot_nu_nup(
                         gamma_plot, omega=omega, name=f"Gamma_{channel}", output_dir=config.output.plotting_path
                     )
@@ -550,7 +557,7 @@ def run_dga_routine(comm: MPI.Comm) -> int:
             sigma_dga,
             kx,
             ky,
-            title=r"$\Sigma^{k_xk_y k_z=0;\nu=0}$",
+            title=r"\Sigma",
             name="Sigma_dga_kz0",
             output_dir=config.output.plotting_path,
         )
@@ -558,7 +565,7 @@ def run_dga_routine(comm: MPI.Comm) -> int:
             sigma_dga,
             kx,
             ky,
-            title=r"\Sigma^{k_xk_y k_z=0;\nu=0}",
+            title=r"\Sigma",
             name="Sigma_dga_kz0",
             output_dir=config.output.plotting_path,
         )
@@ -568,7 +575,7 @@ def run_dga_routine(comm: MPI.Comm) -> int:
             giwk_dga,
             kx,
             ky,
-            title=r"$G^{k_x k_y k_z=0;\nu=0}$",
+            title="G",
             name="Giwk_dga_kz0",
             output_dir=config.output.plotting_path,
         )
@@ -576,7 +583,7 @@ def run_dga_routine(comm: MPI.Comm) -> int:
             giwk_dga,
             kx,
             ky,
-            title=r"G^{k_x k_y k_z=0;\nu=0}",
+            title="G",
             name="Giwk_dga_kz0",
             output_dir=config.output.plotting_path,
         )

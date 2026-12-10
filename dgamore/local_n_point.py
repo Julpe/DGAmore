@@ -10,7 +10,6 @@ shared frequency transformations (cut, diagonal extension, full/half range conve
 on top of :class:`IHaveMat`.
 """
 
-import itertools
 import os
 
 import numpy as np
@@ -120,12 +119,12 @@ class LocalNPoint(IHaveMat):
         """
         Returns the number of bosonic frequencies in the object.
 
-        :return: The half-width of the bosonic frequency box (0 if there is no bosonic axis).
+        :return: The half-width of the bosonic frequency box (0 if there is no bosonic axis), also in the half range.
         """
         if self.num_wn_dimensions == 0:
             return 0
         axis = -(self.num_wn_dimensions + self.num_vn_dimensions)
-        return self.original_shape[axis] // 2
+        return self.original_shape[axis] // 2 if self.full_niw_range else self.original_shape[axis] - 1
 
     @property
     def niv(self) -> int:
@@ -664,7 +663,7 @@ class LocalNPoint(IHaveMat):
             2) [i,i,j,j]
             3) [i,j,j,i]
             4) [i,j,i,j]
-            5) 3–1 patterns [i,j,j,j]
+            5) 3-1 patterns [i,j,j,j], [j,i,j,j], [j,j,i,j] and [j,j,j,i], each position on its own
 
         :param orbitals: A group (list of 1-based orbital indices) or a list of such groups to make degenerate.
         :param orbital_axes: The axes of ``mat`` that carry the orbital indices (length 2 or 4).
@@ -734,17 +733,11 @@ class LocalNPoint(IHaveMat):
                 patterns = [[i, j, i, j] for i in group for j in group if i != j]
                 average_patterns(patterns)
 
-                # 5) 3–1 patterns [i,j,j,j] and permutations
-                patterns = set()
-                for i in group:
-                    for j in group:
-                        if i == j:
-                            continue
-                        base = [i, j, j, j]
-                        for perm in itertools.permutations(base):
-                            patterns.add(tuple(perm))
-                patterns = [list(p) for p in patterns]
-                average_patterns(patterns)
+                # 5) 3-1 patterns, one set per position of the odd orbital: no symmetry relates [i,j,j,j] and [j,i,j,j]
+                for pos in range(4):
+                    average_patterns(
+                        [[i if ax == pos else j for ax in range(4)] for i in group for j in group if i != j]
+                    )
 
             elif len(orbital_axes) == 2:
                 # 1) diagonals [i,i]
@@ -769,7 +762,7 @@ class LocalNPoint(IHaveMat):
             2) [i,i,j,j]
             3) [i,j,j,i]
             4) [i,j,i,j]
-            5) 3–1 patterns [i,j,j,j]
+            5) 3-1 patterns [i,j,j,j], [j,i,j,j], [j,j,i,j] and [j,j,j,i], each position on its own
 
         :param orbitals: A group (list of 1-based orbital indices) or a list of such groups to check.
         :param orbital_axes: The axes of ``mat`` that carry the orbital indices (length 2 or 4).
@@ -839,18 +832,11 @@ class LocalNPoint(IHaveMat):
                 if not check_patterns(patterns):
                     return False
 
-                # 5) 3–1 patterns [i,j,j,j] and permutations
-                patterns = set()
-                for i in group:
-                    for j in group:
-                        if i == j:
-                            continue
-                        base = [i, j, j, j]
-                        for perm in itertools.permutations(base):
-                            patterns.add(tuple(perm))
-                patterns = [list(p) for p in patterns]
-                if not check_patterns(patterns):
-                    return False
+                # 5) 3-1 patterns, one set per position of the odd orbital
+                for pos in range(4):
+                    patterns = [[i if ax == pos else j for ax in range(4)] for i in group for j in group if i != j]
+                    if not check_patterns(patterns):
+                        return False
 
             elif len(orbital_axes) == 2:
                 # 1) diagonals [i,i]

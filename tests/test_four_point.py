@@ -897,6 +897,14 @@ def test_identity_shapes_and_like(rng):
     assert I2.num_vn_dimensions == target.num_vn_dimensions
 
 
+@pytest.mark.parametrize("niw", [2, 3])
+def test_identity_like_matches_a_half_range_target(niw):
+    """identity_like of a half bosonic range FourPoint has its shape, for an even and an odd niw."""
+    target = FourPoint.identity(n_bands=2, niw=niw, niv=2, nq_tot=2, nq=(2, 1, 1), num_vn_dimensions=2)
+    assert not target.full_niw_range and target.niw == niw
+    assert FourPoint.identity_like(target).current_shape == target.current_shape
+
+
 def test_four_point_identity_is_valid_and_complex64():
     """FourPoint.identity is built directly in the complex64 storage dtype."""
     ident = FourPoint.identity(1, 1, 2, nq_tot=1, nq=(1, 1, 1), num_vn_dimensions=2)

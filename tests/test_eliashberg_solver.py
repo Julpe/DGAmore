@@ -303,18 +303,18 @@ def test_transform_vertex_loc_frequencies_w0_is_crossed_slot_form(o):
 
 
 @pytest.mark.parametrize("o", [2, 1])
-def test_pairing_vertex_contraction_uses_triqs_leg_order(o):
-    """The 'abcd->badc' permute makes the contraction TRIQS-order; w2dynamics order agrees only for one band."""
+def test_pairing_vertex_contraction_reads_legs_3_1_as_the_output_pair(o):
+    """The 'abcd->cdab' permute contracts legs 4, 2 with the gap and leaves 3, 1; the raw order agrees for one band."""
     rng = np.random.default_rng(3)
     nq, nv = (2, 2, 1), 4
     shape = (*nq, o, o, o, o, nv, nv)
     gamma = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex64)
     x = (rng.standard_normal((*nq, o, o, nv)) + 1j * rng.standard_normal((*nq, o, o, nv))).astype(np.complex64)
-    ref = np.einsum("xyzcadbvp,xyzcdp->xyzabv", gamma, x, optimize=True)
-    badc = FourPoint(
+    ref = np.einsum("xyzbdacvp,xyzcdp->xyzabv", gamma, x, optimize=True)
+    cdab = FourPoint(
         gamma.copy(), SpinChannel.SING, nq, 0, 2, True, True, False, FrequencyNotation.PP
-    ).permute_orbitals("abcd->badc")
-    fixed = _apply_gamma_pp(_gamma_to_matmul_layout(badc.mat), x, o)
+    ).permute_orbitals("abcd->cdab")
+    fixed = _apply_gamma_pp(_gamma_to_matmul_layout(cdab.mat), x, o)
     raw = _apply_gamma_pp(_gamma_to_matmul_layout(gamma), x, o)
     assert np.allclose(fixed, ref, atol=1e-4)
     assert (o == 1) == np.allclose(raw, ref, atol=1e-4)
@@ -338,7 +338,7 @@ def _graded_orbital_symmetrization(gamma: np.ndarray, generators: list[tuple[tup
 def _matvec_direct_term_single_slice(
     gamma: np.ndarray, g_plus: np.ndarray, g_minus: np.ndarray, gap: np.ndarray, n_bands: int
 ) -> np.ndarray:
-    """Applies the Eliashberg matvec direct term for one slice: pp bubble times gap, then the badc-permuted vertex."""
+    """Applies the Eliashberg matvec direct term for one slice: pp bubble times gap, then the cdab-permuted vertex."""
     chi0 = np.einsum("ad,bc->abcd", g_plus, g_minus)[None, None, None, ..., None]
     gap_gg = _apply_gchi0_pp(_chi0_to_matmul_layout(chi0), gap[None, None, None, ..., None].ravel(), n_bands)
     vertex = FourPoint(
@@ -351,7 +351,7 @@ def _matvec_direct_term_single_slice(
         True,
         False,
         FrequencyNotation.PP,
-    ).permute_orbitals("abcd->badc")
+    ).permute_orbitals("abcd->cdab")
     return _apply_gamma_pp(_gamma_to_matmul_layout(vertex.mat), gap_gg, n_bands)[0, 0, 0, :, :, 0]
 
 
@@ -383,8 +383,8 @@ def test_matvec_direct_term_matches_thesis_eq_4_40_on_physical_sector(channel):
 
 
 @pytest.mark.parametrize("o", [2, 1])
-def test_badc_permute_is_noop_for_swap_and_tr_symmetric_pairing_vertex(o):
-    """For a swap- and TR-symmetric pairing vertex the badc permute is a no-op, so w2dynamics and TRIQS orders agree."""
+def test_cdab_permute_is_noop_for_swap_and_tr_symmetric_pairing_vertex(o):
+    """For a swap- and TR-symmetric pairing vertex the cdab permute is a no-op, so the raw and the read order agree."""
     rng = np.random.default_rng(5)
     nq, nv = (1, 1, 1), 1
 
@@ -396,7 +396,7 @@ def test_badc_permute_is_noop_for_swap_and_tr_symmetric_pairing_vertex(o):
         padded = mat[None, None, None, ..., None, None].copy()
         return _apply_gamma_pp(_gamma_to_matmul_layout(padded), x, o)
 
-    def badc(mat):
+    def cdab(mat):
         return (
             FourPoint(
                 mat[None, None, None, ..., None, None].copy(),
@@ -409,12 +409,50 @@ def test_badc_permute_is_noop_for_swap_and_tr_symmetric_pairing_vertex(o):
                 False,
                 FrequencyNotation.PP,
             )
-            .permute_orbitals("abcd->badc")
+            .permute_orbitals("abcd->cdab")
             .mat[0, 0, 0, :, :, :, :, 0, 0]
         )
 
-    assert np.allclose(contract(badc(gamma_sym)), contract(gamma_sym), atol=1e-4)
-    assert (o == 1) == np.allclose(contract(badc(gamma)), contract(gamma), atol=1e-4)
+    assert np.allclose(contract(cdab(gamma_sym)), contract(gamma_sym), atol=1e-4)
+    assert (o == 1) == np.allclose(contract(cdab(gamma)), contract(gamma), atol=1e-4)
+
+
+@pytest.mark.parametrize("channel", [SpinChannel.SING, SpinChannel.TRIP])
+def test_kernel_spectrum_does_not_depend_on_a_complex_orbital_basis(monkeypatch, channel):
+    """A complex orbital rotation (c -> V c on legs 1, 3, cdag on 2, 4) of a generic vertex keeps the spectrum."""
+    nq, o, n2 = (1, 1, 1), 2, 4
+    config.lattice.nk = nq
+    config.lattice.k_grid = bz.KGrid(nq, symmetries=[])
+    config.sys.beta = 10.0
+    config.eliashberg.n_eig = 1
+    config.eliashberg.epsilon = 1e-10
+    config.eliashberg.symmetry = "random"
+    config.eliashberg.resolve_parity_sectors = False
+    config.logger = MagicMock()
+    rng = np.random.default_rng(7)
+    gamma = rng.standard_normal((1, o, o, o, o, n2, n2)) + 1j * rng.standard_normal((1, o, o, o, o, n2, n2))
+    chi0 = rng.standard_normal((1, o, o, o, o, n2)) + 1j * rng.standard_normal((1, o, o, o, o, n2))
+    v = np.linalg.qr(rng.standard_normal((o, o)) + 1j * rng.standard_normal((o, o)))[0]
+    gamma_v = np.einsum("qabcdxy,ia,jb,kc,ld->qijklxy", gamma, v, v.conj(), v, v.conj())
+    chi0_v = np.einsum("qabcdx,ia,jb,kc,ld->qijklx", chi0, v, v, v.conj(), v.conj())
+    dense = []
+
+    def fake_eigsh(op, k, tol, v0, which, maxiter, ncv=None):
+        n = op.shape[0]
+        dense.append(np.column_stack([op.matvec(np.eye(n, dtype=np.complex128)[:, i]) for i in range(n)]))
+        return np.ones(k), np.ones((n, k), dtype=np.complex128)
+
+    monkeypatch.setattr("dgamore.eliashberg_solver.sp.sparse.linalg.eigsh", fake_eigsh)
+    for g, c in ((gamma, chi0), (gamma_v, chi0_v)):
+        solve_eliashberg_lanczos(
+            FourPoint(g, channel, nq, 0, 2, True, True, True, FrequencyNotation.PP),
+            FourPoint(c, SpinChannel.NONE, nq, 0, 1, True, True, True, FrequencyNotation.PP),
+            (0, 0),
+        )
+    ev, ev_v = (np.linalg.eigvals(m) for m in dense)
+
+    # the matvec runs in complex64; the reading of legs 2, 4 as the output pair is off by 0.4 here
+    assert np.abs(ev[:, None] - ev_v[None, :]).min(axis=1).max() < 1e-5 * np.abs(ev).max()
 
 
 @pytest.mark.parametrize("o", [2, 3, 4, 5])
@@ -945,7 +983,7 @@ def _single_rank_matmul_layout(gamma, norm):
     """Prepares the pairing vertex the way the single-rank solve does and returns its scaled matmul layout."""
     k_grid = config.lattice.k_grid
     prepared = deepcopy(gamma).map_to_full_bz(k_grid, k_grid.nk).decompress_q_dimension().fft(False)
-    prepared.permute_orbitals("abcd->badc", False).swap_fermionic_frequency_axes(False)
+    prepared.permute_orbitals("abcd->cdab", False)
     layout = _gamma_to_matmul_layout(prepared.mat)
     layout *= norm
     return layout
@@ -3040,7 +3078,7 @@ def test_kernel_conserves_frequency_parity_only_for_tr_inversion_symmetric_verte
 
 @pytest.mark.parametrize("channel", [SpinChannel.SING, SpinChannel.TRIP])
 def test_pairing_kernel_is_the_direct_term_plus_its_exchange_for_any_vertex(monkeypatch, channel):
-    """For any vertex the kernel is (1 + E) D, E the exchange (E X)_ab(k, v) = sign X_ba(-k, -v)."""
+    """Any vertex gives (1 + E) D: D_ab(k, v) = sum Gamma_bdac(v, v') Y_cd(v'), E X_ab(k, v) = sign X_ba(-k, -v)."""
     monkeypatch.setattr(n_point_base, "DTYPE", np.complex128)
     nq, o, niv_pp = (3, 2, 1), 2, 2
     nq_tot, n2 = int(np.prod(nq)), 2 * niv_pp
@@ -3058,7 +3096,7 @@ def test_pairing_kernel_is_the_direct_term_plus_its_exchange_for_any_vertex(monk
     direct = np.zeros((nq_tot, o, o, n2, nq_tot, o, o, n2), complex)
     for ik, jk in np.ndindex(nq_tot, nq_tot):
         q = np.ravel_multi_index(tuple(np.mod(k[ik] - k[jk], nq)), nq)
-        direct[ik, :, :, :, jk] = np.einsum("cadbpv,cdefp->abvefp", gamma[q], chi0[flat[jk]])
+        direct[ik, :, :, :, jk] = np.einsum("bdacvp,cdefp->abvefp", gamma[q], chi0[flat[jk]])
     direct = direct.reshape(kernel.shape) * 0.5 / (nq_tot * config.sys.beta)
     idx = np.arange(len(kernel)).reshape(nq_tot, o, o, n2)
     exchange = np.zeros(kernel.shape)
@@ -3377,7 +3415,7 @@ def _loewdin(block: np.ndarray) -> np.ndarray:
 
 
 def test_mirror_acts_on_orbitals_only_for_non_scalar_matrices():
-    """Conjugation by U is the identity map exactly when U is a multiple of the identity (a global phase cancels)."""
+    """U D U^T (U^2 = 1) is the identity map exactly when U is a multiple of the identity."""
     assert not _mirror_acts_on_orbitals(None)
     assert not _mirror_acts_on_orbitals(np.eye(1, dtype=complex))
     assert not _mirror_acts_on_orbitals(np.eye(3, dtype=complex))
@@ -3421,6 +3459,20 @@ def test_mirror_operator_is_an_involution_and_norm_preserving():
         op = _mirror_operator(gap_shape, axis, u)
         assert np.allclose(op(op(column)), column, atol=1e-12)
         assert np.isclose(np.linalg.norm(op(column)), np.linalg.norm(column))
+
+
+def test_mirror_operator_transforms_the_gap_as_a_pair_amplitude_for_a_complex_orbital_mirror():
+    """With a complex orbital mirror U (any global phase) the gap goes to U D(M k) U^T, an involution."""
+    gap_shape = (4, 3, 1, 2, 2, 4)
+    rng = np.random.default_rng(3)
+    v = np.linalg.qr(rng.standard_normal((2, 2)) + 1j * rng.standard_normal((2, 2)))[0]
+    u0 = v @ np.diag([1.0, -1.0]) @ v.conj().T
+    gap = rng.standard_normal(gap_shape) + 1j * rng.standard_normal(gap_shape)
+    op = _mirror_operator(gap_shape, 0, np.exp(0.7j) * u0)
+
+    expected = np.einsum("ap,xyzpqv,bq->xyzabv", u0, gap[(-np.arange(4)) % 4], u0)
+    assert np.allclose(op(gap.ravel()), expected.ravel(), atol=1e-12)
+    assert np.allclose(op(op(gap.ravel())), gap.ravel(), atol=1e-12)
 
 
 def test_mirror_operator_without_an_orbital_matrix_is_a_pure_momentum_reflection():
