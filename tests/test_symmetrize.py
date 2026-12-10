@@ -4,9 +4,42 @@
 # DGAmore - Multi-Orbital Ladder Dynamical Vertex Approximation (LDGA) &
 #           Eliashberg Equation Solver for Strongly Correlated Electron Systems
 
+import builtins
+import itertools as it
+
+import h5py
+import numpy as np
 import pytest
 
 from dgamore.symmetrize import *
+
+# spin patterns of the six SU(2) components extract_g2_general returns, in its return order
+SPINS = {
+    "uuuu": [1, 1, 1, 1],
+    "dddd": [0, 0, 0, 0],
+    "dduu": [0, 0, 1, 1],
+    "uudd": [1, 1, 0, 0],
+    "uddu": [1, 0, 0, 1],
+    "duud": [0, 1, 1, 0],
+}
+GROUP = "worm-last/ineq-001/g4iw-worm"
+
+
+def _write_raw_vertex(path, convention: int = 1, nb: int = 2, niw: int = 1, niv: int = 2) -> dict:
+    """
+    Writes a w2dynamics worm vertex file, every component stored as [v, v', w], with random content, and returns the
+    content by (bands, spins).
+    """
+    rng = np.random.default_rng(1)
+    raw = {}
+    with h5py.File(path, "w") as f:
+        f.create_group(".config").attrs.update({"qmc.wormphconvention": convention, "atoms.1.nd": nb})
+        for bands in it.product(range(nb), repeat=4):
+            for spins in SPINS.values():
+                value = rng.standard_normal((2 * niv, 2 * niv, 2 * niw + 1)) * (1 + 1j)
+                raw[bands, tuple(spins)] = value
+                f[f"{GROUP}/{component2index_general(nb, 4, list(bands), spins):05}/value"] = value
+    return raw
 
 
 @pytest.mark.parametrize("num_bands", [1, 2, 3, 4])
@@ -237,3 +270,74 @@ def test_both_indexing_schemes_produce_correct_number_of_unique_indices(num_band
     }
     assert len(band_indices) == num_bands**4
     assert len(spin_indices) == num_bands**4
+
+
+def test_extract_g2_general_puts_the_bosonic_axis_first_and_keeps_nu_before_nu_prime(tmp_path):
+    """Every component comes out as [w, v, v'] from the stored [v, v', w], at its orbitals and spin pattern."""
+    raw = _write_raw_vertex(tmp_path / "Vertex.hdf5")
+    with h5py.File(tmp_path / "Vertex.hdf5", "r") as f:
+        indices = list(f[GROUP].keys())
+        assert get_niw_niv(f, GROUP, indices) == (1, 2)
+        components = extract_g2_general(GROUP, indices, f, 2, 1, 2)
+
+    for g2, spins in zip(components, SPINS.values()):
+        for bands in it.product(range(2), repeat=4):
+            assert np.array_equal(g2[bands], raw[bands, tuple(spins)].transpose(2, 0, 1))
+
+
+def test_extract_g2_general_zeroes_and_reports_a_non_finite_component(tmp_path, capsys):
+    """A NaN in a stored component is set to zero with a printed warning naming the component."""
+    _write_raw_vertex(tmp_path / "Vertex.hdf5", nb=1)
+    with h5py.File(tmp_path / "Vertex.hdf5", "r+") as f:
+        key = list(f[GROUP].keys())[0]
+        f[f"{GROUP}/{key}/value"][0, 1, 2] = np.nan
+        components = extract_g2_general(GROUP, list(f[GROUP].keys()), f, 1, 1, 2)
+
+    assert all(np.isfinite(g2).all() for g2 in components)
+    assert f"1 non-finite entries (NaN or inf) of component {key}" in capsys.readouterr().out
+
+
+def test_get_niw_niv_refuses_an_odd_number_of_fermionic_frequencies(tmp_path):
+    """The fermionic axis of a stored component must hold an even number of frequencies."""
+    with h5py.File(tmp_path / "Vertex.hdf5", "w") as f:
+        f[f"{GROUP}/00001/value"] = np.zeros((3, 3, 1))
+        with pytest.raises(AssertionError, match="fermionic"):
+            get_niw_niv(f, GROUP, ["00001"])
+
+
+def test_main_writes_dens_and_magn_as_v_v_prime_blocks_and_refuses_other_ph_conventions(tmp_path, monkeypatch):
+    """
+    main writes each (w, orbitals) block of G2_dens and G2_magn with v on its first axis, the layout
+    :meth:`~dgamore.dmft_interface.W2dynInterface.get_g2iw` reads, and refuses a vertex file with another
+    WormPHConvention.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(builtins, "input", lambda prompt: "")  # the default file names
+    raw = _write_raw_vertex(tmp_path / "Vertex.hdf5")
+    with pytest.raises(SystemExit):
+        main()
+
+    with h5py.File(tmp_path / "g4iw_sym.hdf5", "r") as f:
+        for bands in it.product(range(2), repeat=4):
+            r = {name: raw[bands, tuple(spins)] for name, spins in SPINS.items()}
+            expected = {
+                "dens": 0.5 * (r["uuuu"] + r["dddd"] + r["uudd"] + r["dduu"]),
+                "magn": 0.25 * (r["uddu"] + r["duud"] + r["uuuu"] + r["dddd"] - r["uudd"] - r["dduu"]),
+            }
+            idx = component2index_band(2, 4, list(bands))
+            for channel, g2 in expected.items():
+                for wn in range(3):
+                    assert np.allclose(f[f"ineq-001/{channel}/{wn:05}/{idx:05}/value"][()], g2[..., wn])
+
+    _write_raw_vertex(tmp_path / "Vertex.hdf5", convention=0)
+    with pytest.raises(ValueError, match="WormPHConvention"):
+        main()
+
+
+def test_complete_lists_matching_paths_and_marks_directories(tmp_path):
+    """The tab completion returns the matching paths one by one, directories with a trailing slash."""
+    (tmp_path / "Vertex.hdf5").touch()
+    (tmp_path / "Vdir").mkdir()
+    matches = {complete(str(tmp_path / "V"), state) for state in range(2)}
+    assert matches == {str(tmp_path / "Vertex.hdf5"), str(tmp_path / "Vdir") + "/"}
+    assert complete(str(tmp_path / "V"), 2) is None

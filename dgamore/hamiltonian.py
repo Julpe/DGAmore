@@ -321,9 +321,11 @@ class Hamiltonian:
         return self._add_kinetic_term(hopping_elements)
 
     def read_hr_w2k(self, filename: str = "./wannier_hr.dat") -> "Hamiltonian":
-        """
+        r"""
         Reads the ``wannier_hr.dat`` file from a wien2k hr file and sets the real-space kinetic Hamiltonian.
         This is then typically Fourier-transformed to momentum space to obtain the k-dependent band dispersion.
+        A row ``Rx Ry Rz m n`` is the wannier90 element :math:`\langle m, \mathbf{0}|H|n, \mathbf{R}\rangle` and is
+        stored at ``er[R, m, n]``, whatever the order of the rows within a lattice vector.
 
         :param filename: Path to the ``wannier_hr.dat`` file.
         :return: ``self`` (for chaining).
@@ -343,6 +345,8 @@ class Hamiltonian:
         ns = 7
         n_tmp = np.size(tmp[2 + nr :]) // ns
         tmp = np.reshape(tmp[2 + nr :], (n_tmp, ns))
+        # a row "R m n" is <m, 0|H|n, R>: sort each R block by (m, n), so that er[R, m, n] holds it
+        tmp = tmp[np.lexsort((tmp[:, 4], tmp[:, 3], np.arange(n_tmp) // n_bands**2))]
 
         self._er_r_grid = np.reshape(tmp[:, 0:3], (nr, n_bands, n_bands, 3))
         self._er_orbs = np.reshape(tmp[:, 3:5], (nr, n_bands, n_bands, 2))
@@ -460,9 +464,10 @@ class Hamiltonian:
         for i in range(0, len(self._er_r_weights), n_columns):
             line = "    ".join(map(str, self._er_r_weights[i : i + n_columns, 0]))
             file.write("    " + line + "\n")
-        hr = self._er.reshape(n_r * n_bands**2, 1)
-        r_grid = self._er_r_grid.reshape(n_r * n_bands**2, 3).astype(int)
-        orbs = self._er_orbs.reshape(n_r * n_bands**2, 2).astype(int)
+        # wannier90 order: the first orbital index m runs fastest within each lattice vector
+        hr = self._er.swapaxes(1, 2).reshape(n_r * n_bands**2, 1)
+        r_grid = self._er_r_grid.swapaxes(1, 2).reshape(n_r * n_bands**2, 3).astype(int)
+        orbs = self._er_orbs.swapaxes(1, 2).reshape(n_r * n_bands**2, 2).astype(int)
 
         for i in range(0, n_r * n_bands**2):
             line = "{: 5d}{: 5d}{: 5d}{: 5d}{: 5d}{: 12.6f}{: 12.6f}".format(
@@ -510,10 +515,11 @@ class Hamiltonian:
         does not matter. Note: The file must not contain any comments or empty lines. The **file** follows the
         w2dynamics layout :math:`C_{ijkl}` (pairs :math:`(i,k)` and :math:`(j,l)`): the intra-orbital U at ``aaaa``,
         the inter-orbital density-density U' at ``abab``, Hund's J at ``abba`` and the pair hopping J at ``aabb``; a
-        density-density non-local term between orbital a at r_lat and orbital b at the origin goes to ``abab`` as
-        well. The tensor is **stored** in the layout of the equations,
-        :math:`U_{1234} c^{\dagger}_1 c_2 c^{\dagger}_3 c_4` (U' at ``aabb``, pair hopping at ``abab``), so the
-        middle two orbital indices are swapped on reading, exactly as :meth:`kanamori_interaction_dp` builds them.
+        density-density non-local term between orbital a at the origin and orbital b at r_lat goes to ``abab`` as
+        well, the orientation of a hopping row of :meth:`read_hr_w2k`. The tensor is **stored** in the layout of
+        the equations, :math:`U_{1234} c^{\dagger}_1 c_2 c^{\dagger}_3 c_4` (U' at ``aabb``, pair hopping at
+        ``abab``), so the middle two orbital indices are swapped on reading, exactly as
+        :meth:`kanamori_interaction_dp` builds them.
 
         :param filename: Path to the umatrix file.
         :return: ``self`` (for chaining).

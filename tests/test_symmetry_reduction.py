@@ -1959,6 +1959,32 @@ def test_check_correlated_group_refuses_an_operation_that_the_hybridization_brea
         sr.check_correlated_group([swap], anisotropic, np.array([0]))
 
 
+def test_check_interaction_group_refuses_operations_that_the_interaction_breaks():
+    """An orbital swap fails for U_0000 != U_1111, a k_x mirror for V(q) != V(-q), a phase i on one orbital for J'."""
+    nk = (4, 1, 1)
+    zero = np.zeros(3, dtype=np.int64)
+    swap = sr._GroupElement(np.eye(3, dtype=np.int64), zero, np.array([[0, 1], [1, 0]]), 1, False, nk)
+    mirror = sr._GroupElement(np.diag([-1, 1, 1]), zero, np.eye(2), 1, False, nk)
+    phase = sr._GroupElement(np.eye(3, dtype=np.int64), zero, np.diag([1, 1j]), 1, False, nk)
+    u = np.zeros((2,) * 4)
+    u[0, 0, 0, 0] = u[1, 1, 1, 1] = 2.0
+    qx = 2 * np.pi * np.arange(nk[0]) / nk[0]
+    vq = np.zeros((*nk, 2, 2, 2, 2), dtype=complex)
+    vq[..., 0, 0, 1, 1] = vq[..., 1, 1, 0, 0] = np.cos(qx)[:, None, None]
+    sr.check_interaction_group([swap, mirror, phase], u, vq)
+
+    vq[..., 0, 0, 1, 1] += 0.3j * np.sin(qx)[:, None, None]
+    with pytest.raises(ValueError, match="interaction"):
+        sr.check_interaction_group([mirror], u, vq)
+    sr.check_interaction_group([swap, phase], u, np.zeros_like(vq))
+    u[0, 1, 0, 1] = u[1, 0, 1, 0] = 0.5
+    with pytest.raises(ValueError, match="interaction"):
+        sr.check_interaction_group([phase], u, np.zeros_like(vq))
+    u[1, 1, 1, 1] = 3.0
+    with pytest.raises(ValueError, match="interaction"):
+        sr.check_interaction_group([swap], u, np.zeros_like(vq))
+
+
 def test_coordinate_mirrors_of_a_hybridized_dispersion_act_on_the_correlated_orbitals():
     """Mirrors solved on the correlated p_x/p_y pair of a three-orbital lattice equal the pair's own up to phases."""
     nk = (4, 4, 1)

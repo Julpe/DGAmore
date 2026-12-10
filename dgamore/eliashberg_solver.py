@@ -938,9 +938,10 @@ def _gap_orbital_mirrors(n_bands: int) -> dict:
     mirrors are read off the Hamiltonian, so :math:`t_{2g}`, :math:`e_g` and any other Wannier basis are covered alike,
     and no symmetry mode is assumed (the solve does not need ``symmetries: auto``).
 
-    A single-orbital gap needs no orbital factor (a :math:`1 \times 1` unitary is a phase, and it cancels in
-    :math:`U \Delta U^\dagger`), and a failure to determine the mirrors is not fatal: the symmetrization then
-    reduces to momentum-only mirrors and falls back to the Loewdin basis wherever those do not resolve a multiplet.
+    A single-orbital gap needs no orbital factor (a :math:`1 \times 1` unitary is a phase, fixed to :math:`\pm 1`
+    by :math:`U^2 = 1`, and the sign cancels in :math:`U \Delta U^T`), and a failure to determine the mirrors is not
+    fatal: the symmetrization then reduces to momentum-only mirrors and falls back to the Loewdin basis wherever those
+    do not resolve a multiplet.
 
     :param n_bands: Number of orbitals of the gap.
     :return: A dict ``{axis: U}`` (empty when there is nothing to apply or the mirrors cannot be determined; with
@@ -969,12 +970,12 @@ def _gap_orbital_mirrors(n_bands: int) -> dict:
 
 def _mirror_acts_on_orbitals(u: np.ndarray | None) -> bool:
     r"""
-    Whether an orbital mirror matrix acts non-trivially on the gap. The gap transforms by conjugation,
-    :math:`\Delta \to U \Delta U^\dagger`, which is the identity map exactly when :math:`U` is a multiple of the
-    identity - a global phase cancels between the two factors.
+    Whether an orbital mirror matrix acts non-trivially on the gap. The gap transforms as a pair amplitude,
+    :math:`\Delta \to U \Delta U^T` with the phase of :math:`U` fixed by :math:`U^2 = 1`, which is the identity map
+    exactly when :math:`U` is a multiple of the identity (then :math:`U = \pm 1` and the sign cancels).
 
     :param u: The orbital mirror matrix, or ``None``.
-    :return: True if conjugation by ``u`` is not the identity map.
+    :return: True if the transformation by ``u`` is not the identity map.
     """
     if u is None or u.shape[0] < 2:
         return False
@@ -1003,9 +1004,13 @@ def _mirror_operator(gap_shape: tuple, axis: int, u: np.ndarray | None):
     Builds the single-axis mirror operator acting on a flattened gap column. A point-group mirror :math:`k_i \to -k_i`
     acts on the orbital indices as well as on the momenta, so with the orbital matrix :math:`U` of that mirror
     (:math:`H(M_i \mathbf{k}) = U H(\mathbf{k}) U^\dagger`, see
-    :func:`~dgamore.symmetry_reduction.find_coordinate_mirror_orbital_unitaries`) the gap transforms as
+    :func:`~dgamore.symmetry_reduction.find_coordinate_mirror_orbital_unitaries`) the gap, a pair amplitude
+    :math:`\langle c_{o_1}(-\mathbf{k}) c_{o_2}(\mathbf{k}) \rangle`, transforms as
 
-    .. math:: \Delta_{o_1 o_2}(\mathbf{k}) \to \left[U\, \Delta(M_i \mathbf{k})\, U^\dagger\right]_{o_1 o_2} .
+    .. math:: \Delta_{o_1 o_2}(\mathbf{k}) \to \left[U\, \Delta(M_i \mathbf{k})\, U^T\right]_{o_1 o_2} .
+
+    :math:`H` fixes :math:`U` only up to a global phase, which does not cancel here; it is set by :math:`U^2 = 1`, so
+    that the operator is an involution, and the sign left over cancels between the two factors.
 
     For :math:`t_{2g}` orbitals :math:`U` is the diagonal sign matrix of the mirror and this reduces to the familiar
     :math:`s_{o_1} s_{o_2} \Delta_{o_1 o_2}(M_i \mathbf{k})`. Dropping the orbital factor (as a momentum-only reflection
@@ -1026,8 +1031,9 @@ def _mirror_operator(gap_shape: tuple, axis: int, u: np.ndarray | None):
     if not _mirror_acts_on_orbitals(u):
         return lambda column: column.reshape(gap_shape)[take].ravel()
 
+    u = u / np.sqrt(np.trace(u @ u) / len(u))
     return lambda column: np.einsum(
-        "ap,...pqv,bq->...abv", u, column.reshape(gap_shape)[take], u.conj(), optimize=True
+        "ap,...pqv,bq->...abv", u, column.reshape(gap_shape)[take], u, optimize=True
     ).ravel()
 
 
@@ -1381,11 +1387,11 @@ def _build_shared_vertex_window(
     Puts one channel's pairing vertex, in matmul layout, into a single MPI shared-memory window of its node. The
     node root holds the gathered irreducible-BZ vertex on entry and publishes it through a temporary node-shared
     window; every rank of the node then builds its share of the full-BZ matmul layout straight into the vertex
-    window, one column block at a time (one output frequency, the stored second frequency :math:`\nu'`, and a range
-    of stored first frequencies :math:`\nu` as input columns, sized by
+    window, one column block at a time (one output frequency, the stored first frequency :math:`\nu`, and a range
+    of stored second frequencies :math:`\nu'` as input columns, sized by
     :data:`~dgamore.memory_estimator.TEAM_BUILD_CHUNK_BYTES`): each block runs through the same :class:`FourPoint`
     chain as the single-rank build (map to the full BZ, Fourier transform over the momenta, reorder the legs
-    ``abcd->badc``) and is written scaled by the kernel prefactor. Every step acts on each column
+    ``abcd->cdab``) and is written scaled by the kernel prefactor. Every step acts on each column
     independently, so the window equals the layout the single-rank solve builds bit for bit. With ``wedge_points``
     only the rows of those real-space points are kept (the star representatives of :func:`_wedge_orbits`). The
     node holds the windows, the irreducible source and one block per rank; the vertex is **consumed** on the node
@@ -1421,10 +1427,10 @@ def _build_shared_vertex_window(
     for i in np.array_split(np.arange(len(chunks)), size)[rank]:
         v, p0, p1 = chunks[i]
         block = FourPoint(
-            irr[..., p0:p1, v], gamma_r_pp.channel, k_grid.nk, 0, 1, False, True, True, FrequencyNotation.PP
+            irr[..., v, p0:p1], gamma_r_pp.channel, k_grid.nk, 0, 1, False, True, True, FrequencyNotation.PP
         )
         block = block.map_to_full_bz(k_grid, k_grid.nk).decompress_q_dimension().fft(False)
-        block = block.permute_orbitals("abcd->badc", False).mat.reshape(-1, nb, nb, nb, nb, p1 - p0)
+        block = block.permute_orbitals("abcd->cdab", False).mat.reshape(-1, nb, nb, nb, nb, p1 - p0)
         if wedge_points is not None:
             block = block[wedge_points]
         np.multiply(np.transpose(block, (0, 1, 3, 2, 4, 5)), norm, out=target[:, :, :, v, :, :, p0:p1])
@@ -1820,10 +1826,10 @@ def _build_distributed_window(
     window per node holding that node's rows (see :func:`_window_rows`), without the vertex ever gathered on one
     rank. The momentum-distributed irreducible vertex is transposed (:func:`~dgamore.mpi_utils.transpose_columns`) so
     that the first ``layout.builders`` ranks of every node hold every irreducible momentum of their column blocks
-    (one output frequency, the stored second frequency :math:`\nu'`, and a range of stored first frequencies
-    :math:`\nu` as input columns, sized by :func:`~dgamore.memory_estimator.team_build_columns`). In rounds of one
+    (one output frequency, the stored first frequency :math:`\nu`, and a range of stored second frequencies
+    :math:`\nu'` as input columns, sized by :func:`~dgamore.memory_estimator.team_build_columns`). In rounds of one
     block per builder, every block runs through the chain of :func:`_build_shared_vertex_window` (map to the full BZ,
-    Fourier transform over the momenta, reorder the legs ``abcd->badc``), its rows of every node travel to one rank of
+    Fourier transform over the momenta, reorder the legs ``abcd->cdab``), its rows of every node travel to one rank of
     that node, and that rank writes them scaled into the window. Every element is formed by the same operations as in
     the single-node window. The vertex is **consumed** on every rank.
 
@@ -1853,7 +1859,7 @@ def _build_distributed_window(
         spans = [chunks[i] for i in owned.get(r, [])]
         v_idx = [v for v, p0, p1 in spans for _ in range(p0, p1)]
         p_idx = [p for _, p0, p1 in spans for p in range(p0, p1)]
-        cols_of.append(np.array([p_idx, v_idx], dtype=int).reshape(2, -1))
+        cols_of.append(np.array([v_idx, p_idx], dtype=int).reshape(2, -1))
     received = mpi_utils.transpose_columns(gamma_r_pp.mat, mpi_dist, cols_of)
     gamma_r_pp.free()
     mine = owned.get(rank, [])
@@ -1866,7 +1872,7 @@ def _build_distributed_window(
             cols = received[..., starts[step] : starts[step + 1]]
             block = FourPoint(cols, channel, k_grid.nk, 0, 1, False, True, True, FrequencyNotation.PP)
             block = block.map_to_full_bz(k_grid, k_grid.nk).decompress_q_dimension().fft(False)
-            block = block.permute_orbitals("abcd->badc", False).mat.reshape(-1, nb, nb, nb, nb, p1 - p0)
+            block = block.permute_orbitals("abcd->cdab", False).mat.reshape(-1, nb, nb, nb, nb, p1 - p0)
             for m, ranks in enumerate(layout.nodes):
                 piece = np.ascontiguousarray(block[_window_rows(layout, m)])
                 dest = ranks[mine[step] % len(ranks)]
@@ -2737,11 +2743,11 @@ def solve_eliashberg_lanczos(
     )
 
     chi0_mm = _chi0_to_matmul_layout(gchi0_q0_pp.mat)
-    # legs 2, 4 of the stored vertex (w2dynamics order c cdag c cdag) are the gap's output legs and carry its second
-    # frequency: abcd->badc plus the frequency swap give _apply_gamma_pp's rows (a, b, output frequency)
+    # legs 3, 1 of the stored vertex (w2dynamics order c cdag c cdag) sit at the gap's (-k, +k) and carry its first
+    # frequency: abcd->cdab gives _apply_gamma_pp's rows (a, b, output frequency), with no time-reversal assumption
     # the kernel prefactor is folded into the persistent vertex once: both matvec terms inherit it by linearity, so
     # the per-matvec full-gap multiply is dropped.
-    gamma_r_pp.permute_orbitals("abcd->badc", False).swap_fermionic_frequency_axes(False)
+    gamma_r_pp.permute_orbitals("abcd->cdab", False)
     gamma_mm = _gamma_to_matmul_layout(gamma_r_pp.mat, scale=norm)
     gamma_r_pp.free()
     resident_gb = psutil.Process().memory_info().rss / 1024**3

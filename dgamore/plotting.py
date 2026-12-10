@@ -16,7 +16,6 @@ import os
 import numpy as np
 from matplotlib import pyplot as plt
 from matplotlib import ticker
-from mpl_toolkits.axes_grid1 import make_axes_locatable
 from scipy.interpolate import RegularGridInterpolator
 
 from dgamore.brillouin_zone import KGrid
@@ -60,6 +59,62 @@ def add_afzb(ax=None, kx=None, ky=None, lw=1.0, marker=""):
     ax.set_ylabel("$k_y$")
 
 
+_K_TICKS = [-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi]
+_K_TICK_LABELS = [r"$-\pi$", r"$-\pi/2$", r"$0$", r"$\pi/2$", r"$\pi$"]
+
+
+def _kz0_plane(obj: IAmNonLocal, index: tuple, pi_shift: bool) -> np.ndarray:
+    r"""
+    Returns ``obj[kx, ky, kz = 0, *index]``, shifted by :math:`\pi` along :math:`k_x` and :math:`k_y` only (so a 3D
+    grid keeps its :math:`k_z = 0` plane) and closed periodically along both, for the closed grids of
+    :attr:`~dgamore.brillouin_zone.KGrid.kx_shift_closed`. Only the plane is copied.
+
+    :param obj: The momentum-dependent object.
+    :param index: The indices of the axes after the momenta.
+    :param pi_shift: Whether to shift :math:`k_x` and :math:`k_y` by :math:`\pi`.
+    :return: The plane of shape ``(nx + 1, ny + 1, ...)``.
+    """
+    mat = obj.mat.reshape(*obj.nq, *obj.mat.shape[1:]) if obj.has_compressed_q_dimension else obj.mat
+    plane = mat[(slice(None), slice(None), 0, *index)]
+    if pi_shift:
+        plane = np.roll(plane, (plane.shape[0] // 2, plane.shape[1] // 2), axis=(0, 1))
+    plane = np.concatenate([plane, plane[:1]], axis=0)
+    return np.concatenate([plane, plane[:, :1]], axis=1)
+
+
+def _format_k_axes(ax, kx: np.ndarray, ky: np.ndarray, zone_boundary: bool = True) -> None:
+    r"""
+    Sets the limits, labels and :math:`\pi` ticks of a :math:`(k_x, k_y)` panel, optionally with the
+    antiferromagnetic zone boundary (see :func:`add_afzb`).
+
+    :param ax: The matplotlib axis.
+    :param kx: The kx grid values.
+    :param ky: The ky grid values.
+    :param zone_boundary: Whether to draw the zone boundary.
+    :return: None.
+    """
+    if zone_boundary:
+        add_afzb(ax=ax, kx=kx, ky=ky, lw=0.6)
+    ax.set(xlim=(kx[0], kx[-1]), ylim=(ky[0], ky[-1]), xlabel=r"$k_x$", ylabel=r"$k_y$", aspect="equal")
+    ax.set_xticks(_K_TICKS, _K_TICK_LABELS)
+    ax.set_yticks(_K_TICKS, _K_TICK_LABELS)
+
+
+def _colorbar(fig, ax, im):
+    """
+    Adds a colorbar with at most five round ticks next to one axis or a list of axes sharing the color scale.
+
+    :param fig: The figure.
+    :param ax: The axis, or the axes, the colorbar belongs to.
+    :param im: The mappable.
+    :return: The colorbar.
+    """
+    cb = fig.colorbar(im, ax=ax, shrink=0.85, aspect=25)
+    cb.locator = ticker.MaxNLocator(nbins=5)
+    cb.update_ticks()
+    return cb
+
+
 def find_zeros(mat: np.ndarray) -> np.ndarray:
     """
     Finds the zero crossings (zero contour) of a real 2D field via a matplotlib contour at level 0.
@@ -101,16 +156,17 @@ def sigma_loc_checks(
     :param show: Whether to display the figure.
     :param save: Whether to save the figure.
     :param name: Name tag used in the output filename.
-    :param xmax: Maximum frequency on the x-axis (defaults to ``5 + 2*beta`` if 0).
+    :param xmax: Largest Matsubara index :math:`n` on the x-axis (defaults to ``5 + 2*beta`` if 0).
     :return: None.
     """
     if xmax == 0:
         xmax = 5 + 2 * beta
+    xmax = (2 * xmax + 1) * np.pi / beta
     fig, axes = plt.subplots(ncols=2, nrows=2, figsize=(8, 5))
     axes = axes.flatten()
 
     for i, siw in enumerate(siw_arr):
-        vn = MFHelper.vn(np.size(siw) // 2)
+        vn = MFHelper.vn(np.size(siw) // 2, beta)
         axes[0].plot(vn, siw.real, label=labels[i])
         axes[1].plot(vn, siw.imag, label=labels[i])
         axes[2].loglog(vn, siw.real, label=labels[i])
@@ -222,49 +278,46 @@ def plot_nu_nup(
     do_save: bool = True,
     output_dir: str = "./",
     name: str = "Name",
-    colormap: str = "RdBu",
+    colormap: str = "RdBu_r",
     show: bool = False,
 ) -> None:
     r"""
     Plots the real and imaginary parts of a local four-point object in the :math:`(\nu, \nu')` plane for fixed
-    orbitals and bosonic frequency :math:`\omega`.
+    orbitals and bosonic frequency :math:`\omega`, frequencies in units of :math:`\pi/\beta` and each part on a color
+    scale symmetric about zero.
 
     :param obj: The :class:`LocalFourPoint` to plot.
     :param orbs: The four orbital indices to select.
-    :param omega: The bosonic frequency index to plot.
+    :param omega: The bosonic frequency index :math:`m` to plot, :math:`\omega_m = 2 m \pi/\beta`.
     :param do_save: Whether to save the figure.
     :param output_dir: Directory to save the figure to.
     :param name: Figure title and output filename tag.
-    :param colormap: The matplotlib colormap.
+    :param colormap: The matplotlib colormap, a diverging one.
     :param show: Whether to display the figure.
     :return: None.
-    :raises ValueError: If ``omega`` is out of range or ``orbs`` does not have four entries.
+    :raises ValueError: If ``omega`` is out of range (negative for a half-range object) or ``orbs`` does not have
+        four entries.
     """
-    if np.abs(omega) > obj.niw:
+    if np.abs(omega) > obj.niw or (omega < 0 and not obj.full_niw_range):
         raise ValueError(f"Omega {omega} out of range.")
     if len(orbs) != 4:
         raise ValueError("'orbs' needs to be of size 4.")
 
-    fig, axes = plt.subplots(ncols=2, figsize=(7, 3), dpi=251)
-    axes = axes.flatten()
-    wn_list = MFHelper.wn(obj.niw)
-    wn_index = np.argmax(wn_list == omega)
-    mat = obj.mat[orbs[0], orbs[1], orbs[2], orbs[3], wn_index, ...]
-    vn = MFHelper.vn(obj.niv)
-    im1 = axes[0].pcolormesh(vn, vn, mat.real, cmap=colormap)
-    im2 = axes[1].pcolormesh(vn, vn, mat.imag, cmap=colormap)
-    axes[0].set_title(r"$\Re$")
-    axes[1].set_title(r"$\Im$")
-    for ax in axes:
-        ax.set_xlabel(r"$\nu_p$")
-        ax.set_ylabel(r"$\nu$")
+    mat = obj.mat[*orbs, omega + obj.niw if obj.full_niw_range else omega]
+    nu = 2 * MFHelper.vn(obj.niv) + 1
+    fig, axes = plt.subplots(ncols=2, figsize=(7.5, 3.3), layout="constrained")
+    for ax, part, values in zip(axes, ("Re", "Im"), (mat.real, mat.imag)):
+        vmax = np.abs(values).max() or 1.0
+        im = ax.pcolormesh(nu, nu, values, cmap=colormap, vmin=-vmax, vmax=vmax, rasterized=True)
+        ax.set_title(rf"$\mathrm{{{part}}}$")
+        ax.set_xlabel(r"$\nu'\;[\pi/\beta]$")
         ax.set_aspect("equal")
-    fig.suptitle(name)
-    fig.colorbar(im1, ax=(axes[0]), aspect=15, fraction=0.08, location="right", pad=0.05)
-    fig.colorbar(im2, ax=(axes[1]), aspect=15, fraction=0.08, location="right", pad=0.05)
-    plt.tight_layout()
+        _colorbar(fig, ax, im)
+    axes[0].set_ylabel(r"$\nu\;[\pi/\beta]$")
+    w = "0" if omega == 0 else rf"{2 * omega}\pi/\beta"
+    fig.suptitle(rf"{name}, orbitals {''.join(str(o) for o in orbs)}, $\omega = {w}$")
     if do_save:
-        plt.savefig(os.path.join(output_dir, f"{name}_w{omega}.pdf"), bbox_inches="tight", pad_inches=0.05)
+        plt.savefig(os.path.join(output_dir, f"{name}_w{omega}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
     if show:
         plt.show()
     else:
@@ -287,14 +340,15 @@ def plot_two_point_kx_ky(
 ):
     r"""
     Plots the real and imaginary parts of a two-point function in the :math:`(k_x, k_y)` plane (at :math:`k_z = 0`
-    and the first positive Matsubara frequency) for fixed orbitals, with the antiferromagnetic zone boundary and
-    optional scatter points overlaid.
+    and the first positive Matsubara frequency :math:`\nu = \pi/\beta`) for fixed orbitals, with the antiferromagnetic
+    zone boundary and optional scatter points overlaid.
 
     :param obj: The two-point object to plot (a :class:`LocalNPoint` / :class:`IAmNonLocal`).
     :param kx: The kx grid values for the plot axes.
     :param ky: The ky grid values for the plot axes.
-    :param pi_shift: Whether to shift the momentum grid by :math:`\pi` before plotting.
-    :param title: Title suffix for the subplots.
+    :param pi_shift: Whether to shift :math:`k_x` and :math:`k_y` by :math:`\pi` before plotting.
+    :param title: The symbol of the function in math mode, e.g. ``r"\Sigma"``; orbitals, momentum and frequency are
+        appended.
     :param name: Output filename tag.
     :param orbs: The two orbital indices to select.
     :param output_dir: Directory to save the figure to.
@@ -308,58 +362,21 @@ def plot_two_point_kx_ky(
     if len(orbs) != 2:
         raise ValueError("'orbs' needs to be of size 2.")
 
-    mat = obj.shift_k_by_pi().mat if pi_shift else obj.mat
-
-    niv = mat.shape[-1] // 2
-    mat = mat[:, :, 0, orbs[0], orbs[1], niv]
-    mat = np.concatenate([mat, mat[0:1, :, ...]], axis=0)
-    mat = np.concatenate([mat, mat[:, 0:1, ...]], axis=1)
-
-    fig, axes = plt.subplots(ncols=2, figsize=(7, 3), dpi=500)
-    axes = axes.flatten()
-    im1 = axes[0].pcolormesh(kx, ky, mat.T.real, cmap=cmap)
-    im2 = axes[1].pcolormesh(kx, ky, mat.T.imag, cmap=cmap)
-    axes[0].set_title(r"$\Re$" + title)
-    axes[1].set_title(r"$\Im$" + title)
-
-    tick_vals = [-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi]
-    tick_labels = [r"$-\pi$", r"$-\frac{\pi}{2}$", r"$0$", r"$\frac{\pi}{2}$", r"$\pi$"]
-
-    for ax in axes:
-        ax.set_xlabel(r"$k_x$")
-        ax.set_aspect("equal")
-        add_afzb(ax=ax, kx=kx, ky=ky, lw=1.0, marker="")
-        ax.set_xticks(tick_vals)
-        ax.set_xticklabels(tick_labels)
-        ax.set_yticks(tick_vals)
-    axes[0].set_ylabel(r"$k_y$")
-    axes[1].set_ylabel("")
-    axes[0].set_yticklabels(tick_labels)
-    axes[1].set_yticklabels([""] * len(tick_labels))
-
-    divider1 = make_axes_locatable(axes[0])
-    cax1 = divider1.append_axes("right", size="5%", pad=0.1)  # 5% width, 10% padding
-    divider2 = make_axes_locatable(axes[1])
-    cax2 = divider2.append_axes("right", size="5%", pad=0.1)  # 5% width, 10% padding
-
-    # fig.suptitle(title)
-    vmin1, vmax1 = im1.get_clim()
-    vmin2, vmax2 = im2.get_clim()
-
-    cb1 = fig.colorbar(im1, cax=cax1, ticks=np.linspace(vmin1, vmax1, 5))
-    cb1.locator = ticker.MaxNLocator(nbins=5)
-    cb1.update_ticks()
-    cb2 = fig.colorbar(im2, cax=cax2, ticks=np.linspace(vmin2, vmax2, 5))
-    cb2.locator = ticker.MaxNLocator(nbins=5)
-    cb2.update_ticks()
-
-    if scatter is not None:
-        for ax in axes:
-            colors = plt.cm.get_cmap(cmap)(np.linspace(0, 1, np.shape(scatter)[0]))
+    plane = _kz0_plane(obj, (*orbs, obj.mat.shape[-1] // 2), pi_shift)
+    fig, axes = plt.subplots(ncols=2, figsize=(7.5, 3.3), layout="constrained")
+    for ax, part, values in zip(axes, ("Re", "Im"), (plane.real, plane.imag)):
+        im = ax.pcolormesh(kx, ky, values.T, cmap=cmap, rasterized=True)
+        ax.set_title(rf"$\mathrm{{{part}}}$")
+        _format_k_axes(ax, kx, ky)
+        _colorbar(fig, ax, im)
+        if scatter is not None:
+            colors = plt.get_cmap(cmap)(np.linspace(0, 1, np.shape(scatter)[0]))
             ax.scatter(scatter[:, 0], scatter[:, 1], marker="o", c=colors)
-    plt.tight_layout()
+    axes[1].set_ylabel("")
+    axes[1].tick_params(labelleft=False)
+    fig.suptitle(rf"${title}_{{{orbs[0]}{orbs[1]}}}(k_x, k_y, k_z = 0;\, \nu = \pi/\beta)$")
     if save:
-        plt.savefig(os.path.join(output_dir, f"{name}.pdf"), bbox_inches="tight", pad_inches=0.05)
+        plt.savefig(os.path.join(output_dir, f"{name}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
     if show:
         plt.show()
     else:
@@ -386,8 +403,9 @@ def plot_two_point_kx_ky_real_and_imag(
     :param obj: The two-point object to plot (a :class:`LocalNPoint` / :class:`IAmNonLocal`).
     :param kx: The kx grid values for the plot axes.
     :param ky: The ky grid values for the plot axes.
-    :param pi_shift: Whether to shift the momentum grid by :math:`\pi` before plotting.
-    :param title: Title (rendered inside the math mode of the subplot titles).
+    :param pi_shift: Whether to shift :math:`k_x` and :math:`k_y` by :math:`\pi` before plotting.
+    :param title: The symbol of the function in math mode, e.g. ``r"\Sigma"``; orbitals, momentum and frequency
+        (:math:`k_z = 0`, :math:`\nu = \pi/\beta`) are appended.
     :param name: Output filename tag (``_real``/``_imag`` is appended).
     :param orbs: The two orbital indices to select.
     :param output_dir: Directory to save the figures to.
@@ -401,42 +419,20 @@ def plot_two_point_kx_ky_real_and_imag(
     if len(orbs) != 2:
         raise ValueError("'orbs' needs to be of size 2.")
 
-    obj = obj.shift_k_by_pi() if pi_shift else obj
-    for idx, mat in enumerate([obj.mat.real, obj.mat.imag]):
-
-        niv = mat.shape[-1] // 2
-        mat = mat[:, :, 0, orbs[0], orbs[1], niv]
-        mat = np.concatenate([mat, mat[0:1, :, ...]], axis=0)
-        mat = np.concatenate([mat, mat[:, 0:1, ...]], axis=1)
-
-        fig, axes = plt.subplots(nrows=1, ncols=1, figsize=(9 * cm, 9 * cm), dpi=500)
-        im = axes.pcolormesh(kx, ky, mat.T, cmap=cmap)
-        axes.set_title(rf"$\Re {title}$" if idx == 0 else rf"$\Im {title}$")
-
-        tick_vals = [-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi]
-        tick_labels = [r"$-\pi$", r"$-\frac{\pi}{2}$", r"$0$", r"$\frac{\pi}{2}$", r"$\pi$"]
-
-        axes.set_xlabel(r"$k_x$")
-        axes.set_ylabel(r"$k_y$")
-        axes.set_aspect("equal")
-
-        axes.set_xticks(tick_vals)
-        axes.set_xticklabels(tick_labels)
-        axes.set_yticks(tick_vals)
-        axes.set_yticklabels(tick_labels)
-
-        divider1 = make_axes_locatable(axes)
-        cax1 = divider1.append_axes("right", size="5%", pad=0.1)  # 5% width, 10% padding
-
-        cb = fig.colorbar(im, cax=cax1)
-        cb.locator = ticker.MaxNLocator(nbins=5)
-        cb.update_ticks()
-        plt.tight_layout()
+    plane = _kz0_plane(obj, (*orbs, obj.mat.shape[-1] // 2), pi_shift)
+    label = rf"{title}_{{{orbs[0]}{orbs[1]}}}(k_x, k_y, k_z = 0;\, \nu = \pi/\beta)"
+    for part, values in (("Re", plane.real), ("Im", plane.imag)):
+        fig, ax = plt.subplots(figsize=(9 * cm, 8 * cm), layout="constrained")
+        im = ax.pcolormesh(kx, ky, values.T, cmap=cmap, rasterized=True)
+        ax.set_title(rf"$\mathrm{{{part}}}\, {label}$")
+        _format_k_axes(ax, kx, ky, zone_boundary=False)
+        _colorbar(fig, ax, im)
         if save:
             plt.savefig(
-                os.path.join(output_dir, f"{name}_{"real" if idx == 0 else "imag"}.pdf"),
+                os.path.join(output_dir, f"{name}_{"real" if part == "Re" else "imag"}.pdf"),
                 bbox_inches="tight",
                 pad_inches=0.05,
+                dpi=300,
             )
         if show:
             plt.show()
@@ -467,7 +463,7 @@ def plot_two_point_kx_ky_with_fs_points(
     :param kx: The kx grid values for the plot axes.
     :param ky: The ky grid values for the plot axes.
     :param pi_shift: Whether to shift the momentum grid by :math:`\pi` before plotting.
-    :param title: Title suffix for the subplots.
+    :param title: The symbol of the function in math mode (see :func:`plot_two_point_kx_ky`).
     :param name: Output filename tag.
     :param orbs: The two orbital indices to select.
     :param output_dir: Directory to save the figure to.
@@ -491,15 +487,16 @@ def plot_gap_function(
     name: str = "",
     orbs: np.ndarray | list | tuple = (0, 0),
     output_dir="./",
-    cmap="magma",
+    cmap="RdBu_r",
     scatter=None,
     do_save: bool = True,
     show: bool = False,
 ):
     r"""
-    Plots the gap function in the :math:`(k_x, k_y)` plane for fixed orbitals. Rather than the real/imaginary parts,
-    it shows the values at the smallest positive and smallest negative fermionic Matsubara frequency, which makes the
-    frequency parity (and hence the gap symmetry) visible.
+    Plots the real part of the gap function in the :math:`(k_x, k_y)` plane at :math:`k_z = 0` for fixed orbitals.
+    Rather than the real/imaginary parts, it shows the values at :math:`\nu = -\pi/\beta` and :math:`+\pi/\beta` on
+    one color scale symmetric about zero, so the sign structure and the frequency parity (equal or inverted colors) are
+    visible.
 
     :param obj: The :class:`GapFunction` to plot.
     :param kx: The kx grid values for the plot axes.
@@ -507,7 +504,7 @@ def plot_gap_function(
     :param name: Output filename tag.
     :param orbs: The two orbital indices to select.
     :param output_dir: Directory to save the figure to.
-    :param cmap: The matplotlib colormap.
+    :param cmap: The matplotlib colormap, a diverging one.
     :param scatter: Optional ``[N, 2]`` array of points to scatter on the plot.
     :param do_save: Whether to save the figure.
     :param show: Whether to display the figure.
@@ -517,53 +514,24 @@ def plot_gap_function(
     if len(orbs) != 2:
         raise ValueError("'orbs' needs to be of size 2.")
 
-    gap = obj.shift_k_by_pi().mat
-    niv_pp = gap.shape[-1] // 2
-    gap = gap[:, :, 0, orbs[0], orbs[1], niv_pp - 1 : niv_pp + 1]
-    gap = np.concatenate([gap, gap[0:1, :, ...]], axis=0)
-    gap = np.concatenate([gap, gap[:, 0:1, ...]], axis=1)
-
-    fig, axes = plt.subplots(ncols=2, figsize=(7, 3), dpi=500)
-    axes = axes.flatten()
-    im1 = axes[0].pcolormesh(kx, ky, gap[..., 0].T.real, cmap=cmap)
-    im2 = axes[1].pcolormesh(kx, ky, gap[..., 1].T.real, cmap=cmap)
-    axes[0].set_title(f"$\\Delta^{{k_x k_y k_z=0;\\nu=\\frac{{\\pi}}{{\\beta}}}}_{{{obj.channel.value[0]}}}$")
-    axes[1].set_title(f"$\\Delta^{{k_x k_y k_z=0;\\nu=-\\frac{{\\pi}}{{\\beta}}}}_{{{obj.channel.value[0]}}}$")
-
-    tick_vals = [-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi]
-    tick_labels = [r"$-\pi$", r"$-\frac{\pi}{2}$", r"$0$", r"$\frac{\pi}{2}$", r"$\pi$"]
-
-    for ax in axes:
-        ax.set_xlabel(r"$k_x$")
-        ax.set_aspect("equal")
-        add_afzb(ax=ax, kx=kx, ky=ky, lw=1.0, marker="")
-        ax.set_xticks(tick_vals)
-        ax.set_xticklabels(tick_labels)
-        ax.set_yticks(tick_vals)
-    axes[0].set_ylabel(r"$k_y$")
-    axes[1].set_ylabel("")
-    axes[0].set_yticklabels(tick_labels)
-    axes[1].set_yticklabels([""] * len(tick_labels))
-
-    divider1 = make_axes_locatable(axes[0])
-    cax1 = divider1.append_axes("right", size="5%", pad=0.1)  # 5% width, 10% padding
-    divider2 = make_axes_locatable(axes[1])
-    cax2 = divider2.append_axes("right", size="5%", pad=0.1)  # 5% width, 10% padding
-
-    # fig.suptitle(title)
-    vmin1, vmax1 = im1.get_clim()
-    vmin2, vmax2 = im2.get_clim()
-
-    fig.colorbar(im1, cax=cax1, ticks=np.linspace(vmin1, vmax1, 5))
-    fig.colorbar(im2, cax=cax2, ticks=np.linspace(vmin2, vmax2, 5))
-
-    if scatter is not None:
-        for ax in axes:
-            colors = plt.cm.get_cmap(cmap)(np.linspace(0, 1, np.shape(scatter)[0]))
+    niv_pp = obj.mat.shape[-1] // 2
+    gap = _kz0_plane(obj, (*orbs, slice(niv_pp - 1, niv_pp + 1)), True).real
+    vmax = np.abs(gap).max() or 1.0
+    fig, axes = plt.subplots(ncols=2, figsize=(7.5, 3.3), layout="constrained")
+    for ax, values, sign in zip(axes, np.moveaxis(gap, -1, 0), "-+"):
+        im = ax.pcolormesh(kx, ky, values.T, cmap=cmap, vmin=-vmax, vmax=vmax, rasterized=True)
+        ax.set_title(rf"$\nu = {sign}\pi/\beta$")
+        _format_k_axes(ax, kx, ky)
+        if scatter is not None:
+            colors = plt.get_cmap(cmap)(np.linspace(0, 1, np.shape(scatter)[0]))
             ax.scatter(scatter[:, 0], scatter[:, 1], marker="o", c=colors)
-    plt.tight_layout()
+    axes[1].set_ylabel("")
+    axes[1].tick_params(labelleft=False)
+    _colorbar(fig, axes, im)
+    channel = {"sing": "singlet", "trip": "triplet"}.get(obj.channel.value, obj.channel.value)
+    fig.suptitle(rf"{channel}: $\mathrm{{Re}}\,\Delta_{{{orbs[0]}{orbs[1]}}}(k_x, k_y, k_z = 0;\, \nu)$")
     if do_save:
-        plt.savefig(os.path.join(output_dir, f"{name}.pdf"), bbox_inches="tight", pad_inches=0.05)
+        plt.savefig(os.path.join(output_dir, f"{name}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
     if show:
         plt.show()
     else:

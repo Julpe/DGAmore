@@ -79,10 +79,10 @@ def test_calculates_correct_bosonic_frequencies_with_full_range():
 
 
 def test_calculates_correct_bosonic_frequencies_with_half_range():
-    """niw is computed correctly for a half bosonic range."""
+    """niw is computed correctly for a half bosonic range: four slices hold w = 0, ..., 3."""
     mat = np.zeros((4, 4, 10))
     obj = LocalNPoint(mat, 2, 1, 1, full_niw_range=False)
-    assert obj.niw == 2
+    assert obj.niw == 3
 
 
 def test_returns_zero_fermionic_frequencies_when_no_vn_dimensions():
@@ -485,6 +485,16 @@ def test_save_writes_the_positive_half_and_leaves_the_object_unchanged(monkeypat
     assert np.array_equal(obj.mat, mat) and obj.full_niw_range == full_niw_range
 
 
+@pytest.mark.parametrize("niw", [3, 4])
+def test_niw_counts_the_positive_bosonic_frequencies_in_the_half_range_as_well(niw):
+    """niw is the same in the full and the half bosonic range, so cut_niw on the half range keeps niw_cut + 1 slices."""
+    full = LocalNPoint(np.random.rand(2, 2, 2 * niw + 1, 4), 2, 1, 1)
+    half = full.copy().to_half_niw_range()
+
+    assert full.niw == half.niw == niw
+    assert half.cut_niw(niw - 1).current_shape[2] == niw
+
+
 def test_symmetrizes_orbitals_correctly():
     """_symmetrize_orbitals averages the requested orbitals and leaves the rest untouched."""
     mat = np.random.rand(4, 4, 4, 4)
@@ -501,6 +511,26 @@ def test_symmetrizes_orbitals_correctly():
     assert not np.allclose(symmetrized_obj[2, 2, 2, 2], symmetrized_obj[3, 3, 3, 3])
     assert not np.allclose(symmetrized_obj[2, 2, 0, 0], symmetrized_obj[3, 3, 1, 1])
     assert not np.allclose(symmetrized_obj[2, 0, 0, 0], symmetrized_obj[3, 1, 1, 1])
+
+
+def test_symmetrize_orbitals_keeps_a_tensor_invariant_under_the_orbital_swap():
+    """_symmetrize_orbitals leaves a two-orbital tensor unchanged that is already invariant under swapping 1 and 2."""
+    mat = np.random.rand(2, 2, 2, 2)
+    mat = mat + mat[::-1, ::-1, ::-1, ::-1]
+    obj = LocalNPoint(mat.copy(), 4, 0, 0)
+
+    assert obj._is_orbitally_symmetrized([1, 2], (0, 1, 2, 3))
+    assert np.allclose(obj._symmetrize_orbitals([1, 2], (0, 1, 2, 3)).mat, mat)
+
+
+def test_detects_a_broken_three_one_pattern_when_every_other_pattern_holds():
+    """_is_orbitally_symmetrized reports False when only a 3-1 component, here [1,2,2,2], breaks the orbital swap."""
+    mat = np.random.rand(2, 2, 2, 2)
+    mat = mat + mat[::-1, ::-1, ::-1, ::-1]
+    mat[0, 1, 1, 1] += 1.0
+    obj = LocalNPoint(mat, 4, 0, 0)
+
+    assert obj._is_orbitally_symmetrized([1, 2], (0, 1, 2, 3)) is False
 
 
 def test_raises_error_for_invalid_orbitals():
@@ -605,19 +635,14 @@ def test_symmetrize_multiple_orbital_sets(orbitals):
         for v in vals:
             assert np.allclose(v, ref)
 
-    vals = []
-
-    for i in orbitals_idx:
-        for j in orbitals_idx:
-            if i != j:
-                base = [i, j, j, j]
-                for perm in set(itertools.permutations(base)):
-                    vals.append(sym_mat[perm])
-
-    if vals:
-        ref = vals[0]
-        for v in vals:
-            assert np.allclose(v, ref)
+    for pos in range(4):
+        vals = [
+            sym_mat[tuple(i if ax == pos else j for ax in range(4))]
+            for i in orbitals_idx
+            for j in orbitals_idx
+            if i != j
+        ]
+        assert all(np.allclose(v, vals[0]) for v in vals)
 
 
 @pytest.mark.parametrize(
@@ -677,18 +702,11 @@ def test_symmetrize_multiple_groups(orbital_groups):
             for v in vals:
                 assert np.allclose(v, ref)
 
-        vals = []
-        for i in group_idx:
-            for j in group_idx:
-                if i != j:
-                    base = [i, j, j, j]
-                    for perm in set(itertools.permutations(base)):
-                        vals.append(sym_mat[perm])
-
-        if vals:
-            ref = vals[0]
-            for v in vals:
-                assert np.allclose(v, ref)
+        for pos in range(4):
+            vals = [
+                sym_mat[tuple(i if ax == pos else j for ax in range(4))] for i in group_idx for j in group_idx if i != j
+            ]
+            assert all(np.allclose(v, vals[0]) for v in vals)
 
     nontrivial_groups = [g for g in orbital_groups if len(g) > 1]
 

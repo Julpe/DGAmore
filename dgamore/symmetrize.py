@@ -266,11 +266,8 @@ def extract_g2_general(group_string: str, indices: list, file: h5py.File, n_band
         if bad.any():
             print(f"WARNING: {np.count_nonzero(bad)} non-finite entries (NaN or inf) of component {idx} set to 0.")
             element[bad] = 0
+    # w2dynamics stores [v, v', w]; the output keeps [w, v, v']
     elements = elements.transpose(0, -1, 1, 2)
-
-    # for some reason, the elements are stored transposed in vv' in symmetrize_old.py
-    # therefore, every time we have to read or write, we have to transpose in vv' (this is a different transpose than above)
-    elements = elements.transpose(0, 1, 3, 2)
 
     # construct G2_dens and G2_magn for the output file
     bands, spins = zip(*(index2component_general(n_bands, 4, int(i))[1:3] for i in indices))
@@ -333,7 +330,7 @@ def save_to_file(output_file: h5py.File, g2_list: list[np.ndarray], names: list[
         for i, j, k, l in it.product(range(nb), repeat=4):
             idx = component2index_band(nb, 4, [i, j, k, l])
             for g2, name in zip(g2_list, names):
-                output_file[f"ineq-{ineq:03}/{name}/{wn:05}/{idx:05}/value"] = g2[i, j, k, l, wn].transpose()
+                output_file[f"ineq-{ineq:03}/{name}/{wn:05}/{idx:05}/value"] = g2[i, j, k, l, wn]
 
 
 def get_niw_niv(vertex_file, g4iw_groupstring, indices):
@@ -421,6 +418,8 @@ def main():
                 )
                 continue
 
+        if vertex_file[".config"].attrs["qmc.wormphconvention"] != 1:
+            raise ValueError("Only w2dynamics vertex files with WormPHConvention = 1 are supported.")
         niw, niv = get_niw_niv(vertex_file, g4iw_groupstring, indices)
         n_bands = int(vertex_file[".config"].attrs[f"atoms.{ineq}.nd"])
 

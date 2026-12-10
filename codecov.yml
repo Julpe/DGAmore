@@ -11,9 +11,7 @@ ignore:
   - "**/DGAmore.py"
   - "**/plotting.py"
   - "**/config_parser.py"
-  - "**/symmetrize.py"
   - "**/ana_cont.py"
-  - "**/dmft_interface.py"
 
 coverage:
   status:

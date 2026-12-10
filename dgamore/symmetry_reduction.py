@@ -1170,6 +1170,59 @@ def check_correlated_group(group, H, orbitals: np.ndarray, atol: float = 1e-8) -
             )
 
 
+def preserves_interaction(g, u_loc: np.ndarray, vq: np.ndarray, atol: float = 1e-8) -> bool:
+    r"""
+    Whether a group element, found from :math:`H(\mathbf{k})` alone, is a symmetry of the interaction too: the local
+    :math:`U_{1234}` and the non-local :math:`V_{1234}(\mathbf{q})` transform like every other two-particle object
+    (legs 1, 3 with :math:`U`, legs 2, 4 with :math:`U^\dagger`, see
+    :meth:`~dgamore.n_point_base.IAmNonLocal.map_to_full_bz`),
+    :math:`X_{1234}(g\mathbf{q}) = U_{1a} U^*_{2b} U_{3c} U^*_{4d}\, X_{abcd}(\mathbf{q})^{(*)}`.
+
+    :param g: The group element.
+    :param u_loc: The local interaction of shape ``(nb, nb, nb, nb)``.
+    :param vq: The non-local interaction of shape ``(nx, ny, nz, nb, nb, nb, nb)`` on the group's grid.
+    :param atol: Absolute tolerance, relative to the largest interaction element.
+    :return: True if the element maps both interactions onto themselves.
+    """
+    u = g.U
+
+    def rotate(x):
+        return np.einsum("ae,bf,cg,dh,...efgh->...abcd", u, u.conj(), u, u.conj(), x.conj() if g.conj else x)
+
+    flat = vq.reshape(-1, *u_loc.shape)
+    tol = atol * max(1.0, np.abs(u_loc).max(), np.abs(flat).max())
+    if not np.allclose(rotate(u_loc), u_loc, rtol=0.0, atol=tol):
+        return False
+    if not flat.any():  # no non-local interaction, the common case: nothing to rotate on the grid
+        return True
+    idx = _g_action_on_kgrid(g, g.nk)
+    rows = max(1, 2**22 // u_loc.size)  # bounds the rotated transient to 64 MiB of complex128
+    return all(
+        np.allclose(flat[idx[s : s + rows]], rotate(flat[s : s + rows]), rtol=0.0, atol=tol)
+        for s in range(0, len(flat), rows)
+    )
+
+
+def check_interaction_group(group, u_loc: np.ndarray, vq: np.ndarray, atol: float = 1e-8) -> None:
+    """
+    Checks that every element of a group found from the Hamiltonian is a symmetry of the interaction as well (see
+    :func:`preserves_interaction`).
+
+    :param group: The group elements.
+    :param u_loc: The local interaction of shape ``(nb, nb, nb, nb)``.
+    :param vq: The non-local interaction of shape ``(nx, ny, nz, nb, nb, nb, nb)`` on the group's grid.
+    :param atol: Absolute tolerance, relative to the largest interaction element.
+    :return: None.
+    :raises ValueError: If an element is not a symmetry of the interaction.
+    """
+    for g in group:
+        if not preserves_interaction(g, u_loc, vq, atol):
+            raise ValueError(
+                f"The operation M = {g.M.tolist()}, U = {np.round(g.U, 3).tolist()} found from H(k) is not a symmetry "
+                f"of the interaction; use explicit lattice symmetries."
+            )
+
+
 def find_coordinate_mirror_orbital_unitaries(H, atol=1e-8, orbitals: np.ndarray | None = None) -> dict:
     r"""
     Solves for the orbital part of the single-axis coordinate mirrors of ``H``, i.e. for each axis :math:`i` a
@@ -1184,8 +1237,9 @@ def find_coordinate_mirror_orbital_unitaries(H, atol=1e-8, orbitals: np.ndarray 
     (:math:`\mathrm{diag}(-1,-1,+1)` for :math:`M_x` in the order :math:`d_{xy}, d_{xz}, d_{yz}`), but nothing here
     assumes a particular orbital set, so :math:`e_g`-based and other Wannier bases work the same way.
 
-    :math:`U_i` is fixed only up to the commutant of :math:`H`, which is harmless where the gap transforms by
-    conjugation (a global phase or sign cancels in :math:`U \Delta U^\dagger`) but does limit what can be recovered:
+    :math:`U_i` is fixed only up to the commutant of :math:`H`; a global phase is harmless for the gap, which fixes
+    it by :math:`U_i^2 = 1` (see :func:`~dgamore.eliashberg_solver._mirror_operator`), but the commutant does limit
+    what can be recovered:
     for an :math:`H` that is exactly orbital-diagonal every diagonal sign matrix solves the relation and the
     canonical identity comes back, and on an axis with two or fewer k-points the momentum action is trivial, so
     there is no orbital information to recover there either. In both cases the mirror degenerates to the

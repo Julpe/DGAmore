@@ -179,7 +179,8 @@ def test_kernel_is_the_direct_term_plus_its_exchange_on_the_two_band_vertex(setu
         gam = captured[ch]["gamma"].astype(np.complex128).reshape(nq_tot, o, o, o, o, n2, n2)
         dense = captured[ch]["dense"].astype(np.complex128)
 
-        d = norm * np.einsum("KQexfypv,Qehp,Qgfp->KxyvQghp", gam[kdiff], giwk, np.conj(giwk), optimize=True)
+        # rows: legs 3, 1 with the first frequency; columns: legs 4, 2 with the second
+        d = norm * np.einsum("KQyfxevp,Qehp,Qgfp->KxyvQghp", gam[kdiff], giwk, np.conj(giwk), optimize=True)
         m_rec = d + sign * d[kminus].swapaxes(1, 2)[:, :, :, ::-1]
         assert np.allclose(dense, m_rec.reshape(dense.shape), atol=1e-5 * np.abs(dense).max())
 
