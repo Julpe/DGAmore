@@ -102,16 +102,21 @@ def run_dga_routine(comm: MPI.Comm) -> int:
     Runs the complete DGA pipeline end to end: config parsing and folder setup, DMFT input loading, the local
     Schwinger-Dyson step (per inequivalent atom, assembled into full multi-band quantities), the non-local
     ladder-DGA self-energy and Green's function, optional analytic continuation, and the optional Eliashberg
-    solution -- saving and plotting results throughout. With more processes than momenta in the irreducible BZ it
-    logs an error and returns right after the config reaches every rank. With the Eliashberg step enabled, rank 0
-    starts the rank-file watchdog (see :func:`~dgamore.eliashberg_solver.start_rank_file_watchdog`) once the folders
-    exist.
+    solution -- saving and plotting results throughout. With ``max_iter`` below 1 it logs an error and returns right
+    after reading the config, before any input is loaded or folder created. With more processes than momenta in the
+    irreducible BZ it logs an error and returns right after the config reaches every rank. With the Eliashberg step
+    enabled, rank 0 starts the rank-file watchdog (see :func:`~dgamore.eliashberg_solver.start_rank_file_watchdog`)
+    once the folders exist.
 
     :param comm: The MPI communicator.
-    :return: The exit status: 1 when there are more processes than momenta in the irreducible BZ, else 0.
+    :return: The exit status: 1 when ``max_iter`` is below 1 or there are more processes than momenta in the
+        irreducible BZ, else 0.
     """
     config_parser = ConfigParser().parse_config(comm)
     logger = config.logger
+    if config.self_consistency.max_iter < 1:
+        logger.error(f"max_iter is {config.self_consistency.max_iter}, so there is nothing to run: exiting.")
+        return 1
     logger.info("Starting DGA routine.")
     logger.info(f"Running on {str(comm.size)} {"process" if comm.size == 1 else "processes"}.")
 
@@ -543,9 +548,6 @@ def run_dga_routine(comm: MPI.Comm) -> int:
         del spectrum
 
     if comm.rank == 0:
-        sigma_dga.save(name=output_files.SIGMA_DGA, output_dir=config.output.output_path)
-        logger.info("Saved non-local self-energy as numpy file.")
-
         giwk_dga.save(name=f"giwk_dga", output_dir=config.output.output_path)
         logger.info("Saved non-local Green's function as numpy file.")
 

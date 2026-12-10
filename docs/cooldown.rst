@@ -274,9 +274,9 @@ At the start of the cycle, the predecessor's result becomes the rung's starting 
 * The cycle looks for ``sigma_dga_interpolated_beta<b>_niv<n>.npy`` in ``previous_sc_path`` and, if several exist,
   takes the one whose ``<b>`` is closest to the rung's inverse temperature. Without ``use_interpolated_sigma`` it
   takes the raw ``sigma_dga_iteration_<i>.npy`` with the highest ``<i>`` instead. Either way the iteration count
-  continues from the highest raw iterate. A finished predecessor that kept no raw iterates (its ``Sigma_Iterates``
-  subfolder deleted, say) is resumed from its final ``sigma_dga.npy``, the same array as its last iterate, or from
-  its interpolated file; its iteration count is then unknown, so the rung starts at iteration 1 and logs a warning.
+  continues from the highest raw iterate. A finished predecessor that kept no raw iterates (a run with
+  ``save_sigma_iterates: False``) is resumed from its final ``sigma_dga.npy``, the same array as its last iterate, or
+  from its interpolated file; its iteration count is then unknown, so the rung starts at iteration 1.
   Beyond its name the file carries no metadata, so its content is taken at face value as a self-energy at the rung's
   own temperature; a predecessor aimed at the wrong ``target_beta`` is only caught when a better-matching file sits
   next to it.
@@ -364,8 +364,8 @@ The only positive evidence that the chain engaged is the log line
 
    Using previous calculation and starting the self-consistency loop at iteration N.
 
-with an iteration number that continues from the predecessor, or iteration 1 after a warning when the predecessor
-kept no raw iterates and the rung resumed from its ``sigma_dga.npy``. If ``previous_sc_path`` does not exist, or
+with an iteration number that continues from the predecessor, or iteration 1 when the predecessor kept no raw
+iterates and the rung resumed from its ``sigma_dga.npy``. If ``previous_sc_path`` does not exist, or
 holds no file matching the requested pattern, the run starts cold from DMFT *without any warning* and finishes with
 plausible-looking output. The usual way to end up there is a predecessor that ran with ``do_interpolation`` set to
 ``False`` while the successor asks for ``use_interpolated_sigma``. The two flags live in different sections and

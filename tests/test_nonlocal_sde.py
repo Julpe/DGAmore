@@ -188,7 +188,7 @@ def test_get_starting_sigma_without_iterates_warm_starts_from_the_final_sigma_at
     monkeypatch, tmp_path, interpolated
 ):
     """Without raw iterates the predecessor's final sigma_dga.npy (or its interpolated file) is a warm start whose
-    loop counts its iterations from one, with a warning."""
+    loop counts its iterations from one, logged as the (not) interpolated sigma without a warning."""
     interpolated_name = "sigma_dga_interpolated_beta25.0_niv4.npy"
     loaded = _previous_run_folder(tmp_path, monkeypatch, ("sigma_dga.npy", interpolated_name))
     config.self_consistency.use_interpolated_sigma = interpolated
@@ -198,7 +198,9 @@ def test_get_starting_sigma_without_iterates_warm_starts_from_the_final_sigma_at
     assert loaded == [interpolated_name if interpolated else "sigma_dga.npy"]
     assert (starting_iter, warm_start) == (0, True)
     assert sigma.mat.shape == (2, 2, 1, 1, 1, 4)
-    assert "iteration 1" in config.logger.warning.call_args.args[0]
+    config.logger.warning.assert_not_called()
+    kind = "interpolated" if interpolated else "not interpolated"
+    config.logger.info.assert_any_call(f"Starting the self-consistency from the {kind} sigma.")
 
 
 def test_nonlocal_hartree_fock_matches_local_reference():
@@ -1751,6 +1753,9 @@ def _setup_self_energy_loop(monkeypatch, tmp_path, proposal_step, max_iter=10, e
     config.box.niw_core, config.box.niv_core, config.box.niv_full, config.box.niv_dmft = 1, 2, 2, 8
     config.sys.beta, config.sys.mu, config.sys.n, config.sys.n_bands = 10.0, 0.5, 1.0, nb
     config.output.output_path = str(tmp_path)
+    config.output.sigma_iterates_path = os.path.join(
+        str(tmp_path), config.self_consistency.sigma_iterates_subfolder_name
+    )
     config.self_consistency.previous_sc_path = ""
     config.self_consistency.mixing_strategy = "linear"
     config.self_consistency.mixing = 0.5
@@ -5256,21 +5261,45 @@ def test_loop_saves_the_raw_proposal_only_with_jacobian_stabilization(monkeypatc
     tracked = [call.kwargs["name"] for call in save.call_args_list]
     assert "sigma_dga_iteration_1" in untracked and "sigma_dga_proposal_iteration_1" not in untracked
     assert "sigma_dga_iteration_1" in tracked and "sigma_dga_proposal_iteration_1" in tracked
-    assert all(call.kwargs["output_dir"] == config.output.sigma_iterates_path for call in save.call_args_list)
+    iterates = [call for call in save.call_args_list if call.kwargs["name"] != "sigma_dga"]
+    assert all(call.kwargs["output_dir"] == config.output.sigma_iterates_path for call in iterates)
 
 
 @pytest.mark.parametrize("save_iterates", [True, False])
 def test_loop_prunes_the_iterates_outside_the_mixing_history_without_save_sigma_iterates(
     monkeypatch, tmp_path, save_iterates
 ):
-    """Without save_sigma_iterates the last mixing_history_length + 1 iterates stay during the loop, the last after it."""
+    """Without save_sigma_iterates the last mixing_history_length + 1 iterates stay during the loop, none after it."""
     run, _, _ = _setup_self_energy_loop(monkeypatch, tmp_path, lambda s, n, a: s.copy(), max_iter=5, epsilon=0.0)
     config.self_consistency.mixing_history_length = 2
     config.self_consistency.save_sigma_iterates = save_iterates
     prune = MagicMock()
     monkeypatch.setattr(nonlocal_sde, "_prune_sigma_iterates", prune)
     run()
-    assert [call.args[0] for call in prune.call_args_list] == ([] if save_iterates else [-1, 0, 1, 2, 3, 5])
+    assert [call.args[0] for call in prune.call_args_list] == ([] if save_iterates else [-1, 0, 1, 2, 3, 6])
+
+
+@pytest.mark.parametrize("save_iterates", [True, False])
+def test_finished_loop_leaves_the_iterates_only_with_save_sigma_iterates(monkeypatch, tmp_path, save_iterates):
+    """A finished run writes sigma_dga.npy, its last iterate, and keeps every iterate with save_sigma_iterates;
+    without it no iterate and no Sigma_Iterates folder remain."""
+    step = _affine_core_step(_STABLE_GAINS)
+    run, _, _ = _setup_self_energy_loop(monkeypatch, tmp_path, step, max_iter=4, epsilon=0.0)
+    config.self_consistency.mixing_history_length = 2
+    config.self_consistency.save_sigma_iterates = save_iterates
+    monkeypatch.setattr(np, "save", lambda path, arr, **kwargs: _write_npy(path, arr))  # conftest stubs both out
+    monkeypatch.setattr(os, "remove", os.unlink)
+    folder = tmp_path / config.self_consistency.sigma_iterates_subfolder_name
+    folder.mkdir()
+    sigma = run()
+    final = np.load(tmp_path / "sigma_dga.npy")
+    assert np.array_equal(final.reshape(sigma.mat.shape), sigma.mat)
+    if save_iterates:
+        assert sorted(os.listdir(folder)) == [f"sigma_dga_iteration_{i}.npy" for i in range(1, 5)]
+        assert np.array_equal(np.load(folder / "sigma_dga_iteration_4.npy"), final)
+        assert not np.array_equal(np.load(folder / "sigma_dga_iteration_3.npy"), final)
+    else:
+        assert not folder.exists()
 
 
 def test_prune_sigma_iterates_deletes_the_iterates_and_proposals_before_the_kept_iteration(monkeypatch, tmp_path):

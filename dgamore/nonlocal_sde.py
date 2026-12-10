@@ -917,9 +917,10 @@ def get_starting_sigma(default_sigma: SelfEnergy) -> tuple[SelfEnergy, int, bool
     several exist); otherwise it is the raw iterate ``sigma_dga_iteration_<i>.npy`` with the highest ``<i>``. The
     iteration count comes from the raw iterates in both cases, read from the run's ``Sigma_Iterates`` subfolder or,
     for a run written before that subfolder existed, from the run folder itself. A finished run without raw iterates
-    (one that wrote ``sigma_dga.npy``, the same array as its last iterate) is resumed from that file, or from its
-    interpolated file with ``use_interpolated_sigma``, with a warning: its iteration count is unknown, so the loop
-    starts at iteration 1. Without a usable file the DMFT self-energy is returned.
+    (a run with ``save_sigma_iterates: False``) is resumed from its ``sigma_dga.npy``, the same array as its last
+    iterate, or from its interpolated file with ``use_interpolated_sigma``; its iteration count is unknown, so the
+    loop starts at iteration 1. The log names only whether the interpolated sigma was read. Without a usable file the
+    DMFT self-energy is returned.
 
     Where the DMFT self-energy obeys the grid's point group (see :func:`_has_point_group_covariance`), a starting
     self-energy that does not obey it to the accuracy of the rotations, ``1e-12`` of its largest entry in either
@@ -961,12 +962,8 @@ def get_starting_sigma(default_sigma: SelfEnergy) -> tuple[SelfEnergy, int, bool
     files = {int(match.group(1)): f for f in iterates if (match := re.search(r"iteration_(\d+)\.npy$", f))}
     max_iter = max(files, default=0)
     max_file = files.get(max_iter, output_files.npy_path(previous_sc_path, output_files.SIGMA_DGA))
-    if not files:
-        if not os.path.isfile(max_file):
-            return default_sigma, 0, False
-        config.logger.warning(
-            f"No {pattern} in {previous_sc_path}: its iteration count is unknown, so the loop starts at iteration 1."
-        )
+    if not files and not os.path.isfile(max_file):
+        return default_sigma, 0, False
 
     if config.self_consistency.use_interpolated_sigma:
         beta_regex = re.compile(r"sigma_dga_interpolated_beta([0-9.eE+-]+)_niv\d+\.npy$")
@@ -978,7 +975,8 @@ def get_starting_sigma(default_sigma: SelfEnergy) -> tuple[SelfEnergy, int, bool
             config.logger.warning(f"No interpolated self-energy found in {previous_sc_path}; starting from DMFT.")
             return default_sigma, 0, False
         max_file = min(betas, key=lambda x: x[0])[1]
-    config.logger.info(f"Starting the self-consistency from {max_file} (iteration {max_iter}).")
+    kind = "interpolated" if config.self_consistency.use_interpolated_sigma else "not interpolated"
+    config.logger.info(f"Starting the self-consistency from the {kind} sigma.")
     mat = np.load(max_file)
     sigma = SelfEnergy(mat, mat.shape[:3], True, False, beta=config.sys.beta).cut_niv(config.box.niv_core)
     sigma = sigma.interpolate_q_grid(config.lattice.k_grid.nk, False)
@@ -2168,6 +2166,10 @@ def calculate_self_energy_q(
     Without a lambda correction the physical susceptibilities of the last proposal are written once after the loop,
     since no iteration reads them from file.
 
+    Rank 0 writes every iterate to the run's ``Sigma_Iterates`` subfolder and the final one as ``sigma_dga.npy`` right
+    after the loop. Without ``save_sigma_iterates`` it keeps only the last ``mixing_history_length + 1`` iterates
+    during the loop and deletes all of them, and the then empty subfolder, once ``sigma_dga.npy`` is written.
+
     :param comm: The MPI communicator.
     :param u_loc: The bare local interaction :math:`U`.
     :param v_nonloc: The non-local interaction :math:`V^{\mathbf{q}}` on the full q-grid; only read on rank 0.
@@ -2677,8 +2679,14 @@ def calculate_self_energy_q(
         if saving is not None:
             saving.result()
     mixing_history = tracker_window = previous_proposal = w_r_full = None  # nothing after the loop reads them
-    if comm.rank == 0 and not config.self_consistency.save_sigma_iterates:
-        _prune_sigma_iterates(current_iter)
+    if comm.rank == 0:
+        # the final sigma is on disk before its iterate goes, so one copy of it always is
+        view.decompress_q_dimension().save(name=output_files.SIGMA_DGA, output_dir=config.output.output_path)
+        logger.info("Saved non-local self-energy as numpy file.")
+        if not config.self_consistency.save_sigma_iterates:
+            _prune_sigma_iterates(current_iter + 1)
+            with suppress(OSError):  # the folder goes once it holds nothing else
+                os.rmdir(config.output.sigma_iterates_path)
     if tracker is not None and comm.rank == 0:
         tracker.release_after_loop()
 
