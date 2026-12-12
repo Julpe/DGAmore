@@ -1624,11 +1624,15 @@ def estimate_peaks(
             remote_single=sigma_shared,
         )
 
-    # Rank-0-serial local SDE (verify-only): the first channel's gamma, gchi and F (niv_full x niv_core) next to the
-    # second's gchi plus three core blocks of its inversions, or next to its gamma, gchi and F (measured)
+    # Rank 0 keeps the first channel's vertex through the second inversion. Both finished vertices are
+    # resident during orbital symmetrization, which makes one extra copy.
     l_core = _two_fermion_block(1, nb, wp, vc)
-    f_full = _two_fermion_block(1, nb, wp, vf, vc)
-    local_single = scale * max(4 * l_core + (3 if symmetrize_orbitals else 2) * f_full, 6 * l_core + f_full)
+    f_full = _two_fermion_block(1, nb, wp, vf, vc_dc)
+    vertices = (3 if symmetrize_orbitals else 2) * f_full
+    if shell:
+        # Appending the second channel's shell columns holds its original array and one shell column too.
+        vertices = max(vertices, 2 * f_full + _two_fermion_block(1, nb, wp, vf, vc + 1))
+    local_single = scale * max(4 * l_core + vertices, 6 * l_core + f_full)
     peaks["local"] = BranchPeak(
         baseline=rank_base,
         giwk_shareable=0.0,
