@@ -130,22 +130,22 @@ def create_generalized_chi_with_shell_correction(
     return ((gchi_aux_sum + gchi0_full_sum - gchi0_core_sum).invert() + u_loc.as_channel(gchi_aux_sum.channel)).invert()
 
 
-def create_full_vertex_from_gamma(gamma_r: LocalFourPoint, gchi0: LocalFourPoint, u_loc: LocalInteraction):
+def create_full_vertex_from_gamma(
+    gamma_r: LocalFourPoint, gchi0: LocalFourPoint, u_loc: LocalInteraction, shell_column: np.ndarray | None = None
+) -> LocalFourPoint:
     r"""
     Returns the local full vertex from the irreducible vertex,
     :math:`F = \Gamma [1 + \frac{1}{\beta^2} \chi_0 \Gamma]^{-1}` (with :math:`\Gamma` padded with :math:`U` beyond
     the core box), on the asymmetric :math:`2 n_{\nu,\mathrm{full}} \times 2 n_{\nu,\mathrm{core}}` box.
 
-    The vertex is only ever read with its second (free) fermionic index on the core box: the double-counting kernel
-    of the non-local self-energy sums the first index over the full asymptotic range but keeps the second one only on
-    the core box, and the Eliashberg equation cuts both indices to ``niv_pp``, which is at most half the core box. The
-    free index is therefore restricted right away instead of being computed and discarded. Only the double-counting
-    kernel needs the summed index on the full box, so this asymmetric object is written to its own ``f_dc_loc`` file
-    while the per-channel ``f_dens_loc``/``f_magn_loc`` files are cut square to the core box.
+    The double-counting contraction sums the first index over the full box. Its free index needs the core
+    columns plus one representative column at each end for the optional shell SDE. The Eliashberg files
+    keep the square core block.
 
     :param gamma_r: The irreducible vertex :math:`\Gamma_{r}` (core box).
     :param gchi0: The bare bubble :math:`\chi_0` (with its fermionic axis taken on the diagonal).
     :param u_loc: The bare local interaction :math:`U`, used to pad the shell.
+    :param shell_column: The column from :func:`create_shell_column` to store at both ends, or None.
     :return: The full vertex :math:`F_{r}` as a :class:`LocalFourPoint`.
     :raises ValueError: If the full fermionic box is narrower than the vertex's own core box.
     """
@@ -154,15 +154,14 @@ def create_full_vertex_from_gamma(gamma_r: LocalFourPoint, gchi0: LocalFourPoint
         raise ValueError("The full fermionic box cannot be narrower than the core box of the irreducible vertex.")
     if niv_full == gamma_r.niv:  # without a shell the low-rank split is not smaller, so solve densely
         return _solve_full_vertex_dense(gamma_r, gchi0, config.sys.beta)
-    return _solve_full_vertex_push_through(gamma_r, gchi0, u_loc.as_channel(gamma_r.channel), config.sys.beta, niv_full)
+    return _solve_full_vertex_push_through(
+        gamma_r, gchi0, u_loc.as_channel(gamma_r.channel), config.sys.beta, niv_full, shell_column
+    )
 
 
-def append_shell_column(
-    f_r: LocalFourPoint, vrg_r: LocalFourPoint, chi_r: LocalFourPoint, u_loc: LocalInteraction
-) -> LocalFourPoint:
+def create_shell_column(vrg_r: LocalFourPoint, chi_r: LocalFourPoint, u_loc: LocalInteraction) -> np.ndarray:
     r"""
-    Appends to the free (second) fermionic axis of the padded local full vertex of
-    :func:`create_full_vertex_from_gamma` its column at a shell frequency :math:`\nu_{\mathrm{s}}`, once at each end,
+    Returns the column of the padded local full vertex at a shell frequency :math:`\nu_{\mathrm{s}}`
     for the Schwinger-Dyson equation on the shell (``config.box.use_shell_sde``). With the irreducible vertex padded
     with :math:`U_{r}` outside the core box, :math:`\Gamma_{r} = U_{r} + \tilde\Gamma_{r}` with :math:`\tilde\Gamma_{r}`
     on the core block alone, the rank-one part splits off (single-boson exchange),
@@ -175,24 +174,20 @@ def append_shell_column(
     with :math:`\gamma^{*}_{r}` the local three-leg vertex on the core box and the compound identity on the shell and
     :math:`\chi_{r}` the shell-corrected local susceptibility. The column does not depend on :math:`\nu_{\mathrm{s}}`.
 
-    :param f_r: The padded full vertex on the :math:`2 n_{\nu,\mathrm{full}} \times 2 n_{\nu,\mathrm{core}}` box;
-        its array is replaced by the :math:`2 n_{\nu,\mathrm{full}} \times 2 (n_{\nu,\mathrm{core}} + 1)` one.
-    :param vrg_r: The local three-leg vertex :math:`\gamma^{*}_{r}` (core box, the bosonic range of ``f_r``).
-    :param chi_r: The shell-corrected local susceptibility :math:`\chi_{r}` (the bosonic range of ``f_r``).
-    :param u_loc: The bare local interaction :math:`U`.
-    :return: ``f_r`` with the shell columns.
+    :param vrg_r: The local three-leg vertex on the core box.
+    :param chi_r: The shell-corrected local susceptibility.
+    :param u_loc: The bare local interaction.
+    :return: One column with the summed fermionic index on the full box.
     """
-    u_r = u_loc.as_channel(f_r.channel)
+    u_r = u_loc.as_channel(chi_r.channel)
     w_r = u_r.mat[..., None] - (u_r @ chi_r @ u_r).mat
-    nf, nc = f_r.niv_first, vrg_r.niv
+    nf, nc = config.box.niv_full, vrg_r.niv
     # the compound identity on the shell gives W itself, written as one value so the column is constant there bit for
     # bit (see LocalFourPoint.first_frequency_is_constant_outside)
-    column = np.empty(w_r.shape + (2 * nf, 1), dtype=f_r.mat.dtype)
+    column = np.empty(w_r.shape + (2 * nf, 1), dtype=vrg_r.mat.dtype)
     column[...] = w_r[..., None, None]
     column[..., nf - nc : nf + nc, 0] = np.einsum("ijabwv,baklw->ijklwv", vrg_r.mat, w_r)
-    f_r.mat = np.concatenate((column, f_r.mat, column), axis=-1)
-    f_r.update_original_shape()
-    return f_r
+    return column
 
 
 def _half_niw_bubble_and_w_dim(gamma_r: LocalFourPoint, gchi0: LocalFourPoint) -> tuple[np.ndarray, int]:
@@ -217,7 +212,12 @@ def _half_niw_bubble_and_w_dim(gamma_r: LocalFourPoint, gchi0: LocalFourPoint) -
 
 
 def _solve_full_vertex_push_through(
-    gamma_r: LocalFourPoint, gchi0: LocalFourPoint, u_channel: LocalInteraction, beta: float, niv_full: int
+    gamma_r: LocalFourPoint,
+    gchi0: LocalFourPoint,
+    u_channel: LocalInteraction,
+    beta: float,
+    niv_full: int,
+    shell_column: np.ndarray | None = None,
 ) -> LocalFourPoint:
     r"""
     Returns :math:`F = \Gamma_U [\mathbb{1} + \frac{1}{\beta^2}\chi_0 \Gamma_U]^{-1}` on the
@@ -243,6 +243,7 @@ def _solve_full_vertex_push_through(
     :param u_channel: The channel-projected local interaction :math:`\mathcal{U}` the shell is padded with.
     :param beta: Inverse temperature :math:`\beta`.
     :param niv_full: Number of positive fermionic frequencies of the summed index :math:`\nu`.
+    :param shell_column: Optional shell column to store at both ends of the free axis.
     :return: The full vertex as a two-fermion :class:`LocalFourPoint`. ``gamma_r`` is not modified.
     """
     o = gamma_r.n_bands
@@ -255,7 +256,14 @@ def _solve_full_vertex_push_through(
 
     r = o2 + o2 * nc
     diag_r = np.arange(r)
-    out = np.empty((o, o, o, o, w_dim, nf, nc), dtype=DTYPE)
+    # Reserve both ends up front so adding the shell never copies the full vertex.
+    width = nc if shell_column is None else nc + 2
+    dtype = DTYPE if shell_column is None else shell_column.dtype
+    out = np.empty((o, o, o, o, w_dim, nf, width), dtype=dtype)
+    columns = out
+    if shell_column is not None:
+        out[..., :1] = out[..., -1:] = shell_column
+        columns = out[..., 1:-1]
 
     for iw in range(w_dim):
         chi0_w = chi0_mat[..., iw, :].transpose(4, 0, 1, 3, 2).reshape(nf, o2, o2) / beta**2
@@ -280,7 +288,8 @@ def _solve_full_vertex_push_through(
         block = np.empty((o2, nf, o2, nc), dtype=DTYPE)
         block[...] = y[:o2].reshape(o2, o2, nc)[:, None]
         block[:, core] += y[o2:].reshape(o2, nc, o2, nc)
-        out[..., iw, :, :] = block.reshape(o, o, nf, o, o, nc).transpose(0, 1, 4, 3, 2, 5)
+        columns[..., iw, :, :] = block.reshape(o, o, nf, o, o, nc).transpose(0, 1, 4, 3, 2, 5)
+        del block
 
     return LocalFourPoint(
         out, gamma_r.channel, 1, 2, gamma_r.full_niw_range, gamma_r.full_niv_range, gamma_r.frequency_notation
@@ -399,9 +408,10 @@ def create_vertex_functions(
     )
 
     # last: the full vertex is the largest output, so the auxiliary susceptibility is gone before it is allocated
-    f_r = create_full_vertex_from_gamma(gamma_r, gchi0, u_loc)
+    shell_column = None
     if config.box.use_shell_sde and config.box.niv_shell > 0:
-        f_r = append_shell_column(f_r, vrg_r, gchi_r_aux_sum, u_loc)
+        shell_column = create_shell_column(vrg_r, gchi_r_aux_sum, u_loc)
+    f_r = create_full_vertex_from_gamma(gamma_r, gchi0, u_loc, shell_column)
     logger.info(f"Local full vertex F^wvv' ({f_r.channel.value}) calculated.")
 
     return gamma_r, gchi_r_aux_sum, vrg_r, f_r, gchi_r

@@ -970,9 +970,9 @@ def test_local_peak_includes_shell_columns(symmetrize):
     w, vc, vf = BASE["niw_core"] + 1, 2 * BASE["niv_core"], 2 * params["niv_full"]
     core = w * vc**2
     expanded = w * vf * (vc + 2)
-    # First channel, old and new second channel, and the column used at both ends.
-    join = 2 * expanded + w * vf * (vc + 1)
-    expected = 4 * core + max(join, (3 if symmetrize else 2) * expanded)
+    # Two preallocated vertices, one shell column and one bosonic slice of the core columns.
+    solve = 2 * expanded + w * vf + vf * vc
+    expected = 4 * core + max(solve, (3 if symmetrize else 2) * expanded)
     assert peak.off_single == SCALE * expected + _v_single(params)
 
 

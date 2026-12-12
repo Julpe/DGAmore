@@ -1630,8 +1630,10 @@ def estimate_peaks(
     f_full = _two_fermion_block(1, nb, wp, vf, vc_dc)
     vertices = (3 if symmetrize_orbitals else 2) * f_full
     if shell:
-        # Appending the second channel's shell columns holds its original array and one shell column too.
-        vertices = max(vertices, 2 * f_full + _two_fermion_block(1, nb, wp, vf, vc + 1))
+        # The second solve holds one shell column and one bosonic slice beside the two expanded vertices.
+        column = _bubble_block(1, nb, wp, vf)
+        block = _two_fermion_block(1, nb, 1, vf, vc)
+        vertices = max(vertices, 2 * f_full + column + block)
     local_single = scale * max(4 * l_core + vertices, 6 * l_core + f_full)
     peaks["local"] = BranchPeak(
         baseline=rank_base,

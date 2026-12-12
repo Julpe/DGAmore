@@ -693,7 +693,7 @@ def attach_dc_interaction(contraction: FourPoint, u_loc: LocalInteraction, per_w
 def split_shell_column(kernel: FourPoint) -> tuple[FourPoint, FourPoint]:
     r"""
     Splits a kernel whose fermionic box is the core box with one shell column at each end (the double-counting kernel
-    with ``config.box.use_shell_sde``, see :func:`~dgamore.local_sde.append_shell_column`) into its core box and its
+    with ``config.box.use_shell_sde``, see :func:`~dgamore.local_sde.create_shell_column`) into its core box and its
     shell column, which does not depend on the shell frequency.
 
     :param kernel: The kernel on :math:`2 (n_{\nu,\mathrm{core}} + 1)` fermionic frequencies; freed.

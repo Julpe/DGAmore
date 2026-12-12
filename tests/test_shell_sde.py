@@ -12,6 +12,7 @@ from dgamore.interaction import LocalInteraction
 from dgamore.local_four_point import LocalFourPoint
 from dgamore.n_point_base import SpinChannel
 from tests import test_sigma_jacobian as tsj
+from tests.conftest import traced_peak
 
 pytestmark = pytest.mark.usefixtures("one_blas_thread")
 
@@ -55,8 +56,8 @@ def test_shell_column_equals_column_of_dense_padded_full_vertex():
         chi_aux = local_sde.create_auxiliary_chi(gamma, gchi0_inv_core, u_loc)
         vrg = local_sde.create_vrg(chi_aux, gchi0_inv_core)
         chi = local_sde.create_generalized_chi_with_shell_correction(chi_aux.sum_over_all_vn(beta), gchi0, u_loc)
-        f_r = local_sde.create_full_vertex_from_gamma(gamma, gchi0_diag, u_loc)
-        f_r = local_sde.append_shell_column(f_r, vrg, chi, u_loc)
+        column = local_sde.create_shell_column(vrg, chi, u_loc)
+        f_r = local_sde.create_full_vertex_from_gamma(gamma, gchi0_diag, u_loc, column)
 
         assert f_r.mat.shape[-1] == 2 * (nvc + 1)
         scale = np.abs(dense.mat).max()
@@ -65,6 +66,17 @@ def test_shell_column_equals_column_of_dense_padded_full_vertex():
         for shell_column in (0, nvf - nvc - 1, nvf + nvc, 2 * nvf - 1):
             for appended in (0, -1):
                 assert np.abs(f_r.mat[..., appended] - dense.mat[..., shell_column]).max() < 1e-5 * scale
+
+
+def test_shell_column_does_not_require_a_second_full_vertex():
+    """A wide shell makes the result dominate the per-frequency solve buffers."""
+    u_loc, gchi0, gammas = _random_local_problem(n_bands=1, niw=16, nvc=10, nvs=300)
+    gamma = gammas[SpinChannel.DENS]
+    column = np.ones(gamma.mat.shape[:5] + (2 * config.box.niv_full, 1), dtype=gamma.mat.dtype)
+    vertex, peak = traced_peak(lambda: local_sde.create_full_vertex_from_gamma(gamma, gchi0, u_loc, column))
+    assert peak < 1.5 * vertex.mat.nbytes
+    assert np.array_equal(vertex.mat[..., :1], column)
+    assert np.array_equal(vertex.mat[..., -1:], column)
 
 
 def _shell_loop_state(monkeypatch, tmp_path, bare_vertex=False):
@@ -79,8 +91,7 @@ def _shell_loop_state(monkeypatch, tmp_path, bare_vertex=False):
     for ch in (SpinChannel.DENS, SpinChannel.MAGN):
         vrg = LocalFourPoint(load(output_files.local_name("vrg", ch)), ch, 1, 1, False, True)
         chi = LocalFourPoint(load(output_files.local_name("chi", ch)), ch, 1, 0, False, True)
-        f_r = local_sde.append_shell_column(LocalFourPoint(f_dc.copy(), ch, 1, 2, False, True), vrg, chi, state.u_loc)
-        columns[ch] = f_r.mat[..., :1]
+        columns[ch] = local_sde.create_shell_column(vrg, chi, state.u_loc)
     column = 0.5 * (columns[SpinChannel.DENS] + 3 * columns[SpinChannel.MAGN])
     with open(tmp_path / f"{output_files.F_DC_LOC}.npy", "wb") as file:  # the autouse fixture mutes np.save
         np.lib.format.write_array(file, np.concatenate((column, f_dc, column), axis=-1))
