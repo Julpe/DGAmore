@@ -321,7 +321,7 @@ def apply_mixing_strategy(
         if not tracker_active:
             return mixed
         niv_mixed = mixed.niv
-        mixed_window = slice(niv_mixed - config.box.niv_sigma, niv_mixed + config.box.niv_sigma)
+        mixed_window = slice(niv_mixed - config.box.niv_core, niv_mixed + config.box.niv_core)
         mixed.mat[..., mixed_window] = tracker.stabilize_step(mixed.mat[..., mixed_window], iterate, residual)
         return mixed
 

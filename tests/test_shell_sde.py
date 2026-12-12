@@ -6,6 +6,7 @@ import pytest
 import dgamore.config as config
 from dgamore import local_sde, memory_estimator, output_files
 from dgamore.bubble_gen import BubbleGenerator
+from dgamore.config_parser import ConfigParser
 from dgamore.greens_function import GreensFunction
 from dgamore.interaction import LocalInteraction
 from dgamore.local_four_point import LocalFourPoint
@@ -130,44 +131,28 @@ def test_shell_sde_of_the_bare_vertex_is_its_kernel_repeated_over_the_shell(monk
     assert np.allclose(on, wide, rtol=0, atol=1e-10 * np.abs(wide).max())
 
 
-def test_exact_jacobian_with_the_shell_sde_matches_central_differences_of_the_loop_map(monkeypatch, tmp_path):
-    """J y equals the central difference of the loop's map along a reachable direction on the full box, the shell
-    kernel's change (the unit-vertex channel terms and the double-counting column) included."""
-    state = _shell_loop_state(monkeypatch, tmp_path)
-    base, mu0 = tsj._start(state)
-    jac = tsj._jacobian(state, base, mu0)
-    x0 = tsj._core(base).copy()
-    assert x0.shape[-1] == 2 * config.box.niv_full
-    y = jac.project(np.random.default_rng(3).standard_normal(jac.n_real))
-    dx = np.reshape(tsj._window(y), x0.shape)
-    y *= 1e-2 * np.linalg.norm(x0) / np.linalg.norm(dx)
-    dx = np.reshape(tsj._window(y), x0.shape)
-
-    jy = jac.matvec(y)
-    jac.free()
-
-    h = 1e-5
-    sides = {}
-    for step in (2, 1, -1, -2):
-        sigma = tsj._with_core(base, x0 + step * h * dx)
-        sides[step] = tsj._core(tsj._proposal(state, sigma, tsj._mu_and_occupations(state, sigma, mu0)))
-    fd = tsj._sector((8 * (sides[1] - sides[-1]) - (sides[2] - sides[-2])) / (12 * h))
-    shell = np.abs(jy - fd).max() / np.abs(fd).max()
-    print(f"exact Jacobian vs five-point difference, shell SDE: max |Jy - fd| / max |fd| = {shell:.2e}")
-    assert np.allclose(jy, fd, rtol=0, atol=1e-7 * np.abs(fd).max())
+@pytest.mark.parametrize("tracker, exact", [(True, False), (False, True), (True, True)])
+def test_shell_sde_rejects_jacobian_options(tracker, exact, monkeypatch, mock_logger):
+    monkeypatch.setattr(config, "logger", mock_logger, raising=False)
+    options = {
+        "box_sizes": {"use_shell_sde": True},
+        "stabilization": {"use_jacobian_stabilization": tracker, "use_exact_jacobian": exact},
+    }
+    with pytest.raises(ValueError, match="use_shell_sde.*use_jacobian_stabilization.*use_exact_jacobian"):
+        ConfigParser()._build_config_from_file(options)
 
 
 def test_memory_estimate_of_the_shell_sde_grows_the_kernel_and_sde_branches_only_where_the_box_grows():
     """The core box as the self-energy box is the estimate without it; the full box grows the kernel section, the
-    column contraction and the exact Jacobian, and leaves the bubble alone."""
+    column contraction and leaves the bubble alone."""
     params = dict(
         n_bands=2, nk_tot=64, nk_irr=10, niw_core=6, niv_core=6, niv_full=10, niv_cut=26, niv_dmft=40, niv_pp=3
     )
-    kwargs = dict(n_ranks=2, with_eliashberg=False, with_exact_jacobian=True, with_jacobian_tracker=True)
+    kwargs = dict(n_ranks=2, with_eliashberg=False)
     off = memory_estimator.estimate_peaks(**params, **kwargs)
     assert memory_estimator.estimate_peaks(**params, **kwargs, niv_sigma=params["niv_core"]) == off
     on = memory_estimator.estimate_peaks(**params, **kwargs, niv_sigma=params["niv_full"])
-    for key in ("chiq_aux", "sde", "exact_jacobian"):
+    for key in ("chiq_aux", "sde"):
         assert on[key].off_distributed + on[key].baseline > off[key].off_distributed + off[key].baseline, key
     assert on["chi0q"].off_distributed == off["chi0q"].off_distributed
 

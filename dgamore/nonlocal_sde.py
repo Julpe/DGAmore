@@ -1885,7 +1885,7 @@ def _jacobian_expander(state: dict) -> Callable[[np.ndarray], np.ndarray] | None
             "are carried without vectors."
         )
         return lambda column: np.zeros(0)
-    niv_tgt, beta_tgt, niv_src = config.box.niv_sigma, config.sys.beta, shape_src[-1] // 2
+    niv_tgt, beta_tgt, niv_src = config.box.niv_core, config.sys.beta, shape_src[-1] // 2
     if niv_src == niv_tgt and beta_src == beta_tgt:
         return lambda column: np.asarray(column, dtype=np.float64)
     weight = np.sqrt(2.0 * k_grid.irrk_count)[:, None, None, None]
@@ -1978,7 +1978,7 @@ def _save_jacobian_spectrum(
     :return: None.
     """
     nb, k_grid = config.sys.n_bands, config.lattice.k_grid
-    shape = (*(int(n) for n in k_grid.nk), nb, nb, 2 * config.box.niv_sigma)
+    shape = (*(int(n) for n in k_grid.nk), nb, nb, 2 * config.box.niv_core)
     grid = {"irrk_ind": np.asarray(k_grid.irrk_ind), "irrk_count": np.asarray(k_grid.irrk_count)}
     tracker.save_spectrum(
         os.path.join(config.output.output_path, JACOBIAN_FILE),
@@ -2202,6 +2202,7 @@ def calculate_self_energy_q(
     :return: The converged (or last-iteration) momentum-dependent DGA :class:`SelfEnergy` on rank 0; ``None`` on every
         other rank.
     """
+    config.validate_shell_sde()
     logger = config.logger
 
     logger.info("Starting with non-local DGA routine.")
@@ -2250,7 +2251,7 @@ def calculate_self_energy_q(
     previous_proposal = None
     if config.stabilization.use_jacobian_stabilization:
         maps = sigma_jacobian.tracker_sector_maps(
-            config.lattice.k_grid, config.box.niv_sigma, config.sys.n_bands, config.sys.beta
+            config.lattice.k_grid, config.box.niv_core, config.sys.n_bands, config.sys.beta
         )
         tracker = JacobianTracker(
             config.self_consistency.mixing, logger, *maps, exact_checks=config.stabilization.use_exact_jacobian

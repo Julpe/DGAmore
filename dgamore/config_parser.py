@@ -93,6 +93,7 @@ class ConfigParser:
         config.self_energy_interpolation = self._build_self_energy_interpolation_config(config_file)
         config.sys = self._build_system_config(config_file)
         config.ana_cont = self._build_ana_cont_config(config_file)
+        config.validate_shell_sde()
 
         for name, section in config_file.items():
             if section is None:

@@ -53,10 +53,13 @@ the noise-removal term :math:`\Sigma_{\mathrm{DMFT}} - \Sigma_{\mathrm{loc}}` th
 the bosonic box cuts off; without it the :math:`1/\imath\nu` coefficient on the shell falls from :math:`U^{2}/4` to
 about :math:`U^{2}\langle n_{\uparrow}n_{\downarrow}\rangle` at half filling. The DMFT self-energy starts at
 ``niv_full``. The self-consistency stores and mixes the self-energy on the whole ``niv_full`` box, and the
-self-energy kernel grows by the factor ``niv_full / niv_core``; the Jacobian tracker and the exact Jacobian act on
-that box too. The local part must run with the switch on, since it writes the shell column into ``f_dc_loc``; a
-non-local step with the switch and a vertex without that column stops with an error. Without a shell the switch has
-no effect.
+self-energy kernel grows by the factor ``niv_full / niv_core``. The local part must run with the switch on, since it
+writes the shell column into ``f_dc_loc``. A non-local step with the switch and a vertex without that column stops
+with an error. Without a shell the frequency range stays unchanged.
+
+The shell SDE does not support Jacobian tracking or exact Jacobian calculations. When ``use_shell_sde`` is enabled,
+both ``stabilization.use_jacobian_stabilization`` and ``stabilization.use_exact_jacobian`` must be ``False``.
+The configuration check rejects either conflict even when ``niv_shell`` is zero.
 
 Lattice and symmetries
 -----------------------
@@ -161,10 +164,11 @@ The ``max_iter`` field puts an upper limit on the number of iterations; if the s
 then, the loop stops and the program exits. The non-local self-energy is written to the output folder for every
 iteration. Convergence itself is judged by ``epsilon`` through three relative residuals of the Schwinger-Dyson
 iteration, each taken over the full momentum grid, all orbital combinations and the positive fermionic frequencies of
-the core box (reported in the log every iteration): the *step* residual (the norm of the change of the mixed
-self-energy between consecutive iterations, divided by the norm of the previous one), the *proposal step* residual
-(the same between the un-mixed proposals of consecutive iterations) and the *map* residual (the distance of the
-proposal from the iterate it was computed from). The real and the imaginary part are measured separately, each
+the iterated box (core plus shell with ``use_shell_sde``, core otherwise). The log reports all three residuals.
+The *step* residual measures the norm of the change between consecutive mixed self-energies divided by the norm
+of the previous one. The *proposal step* residual compares consecutive un-mixed proposals in the same way.
+The *map* residual compares the proposal with the iterate it was computed from.
+The real and the imaginary part are measured separately, each
 against its own norm, and the larger of the two is the residual. All three must fall below ``epsilon``, and the
 chemical potential must also settle, changing by less than a small temperature-dependent threshold between
 iterations. With ``use_jacobian_stabilization`` on, the step residual of a damped step is rescaled to the configured

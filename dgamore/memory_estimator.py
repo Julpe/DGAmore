@@ -1215,9 +1215,9 @@ def estimate_peaks(
     # after it: every rank holds the momentum rows it mixes, rank 0 every row with the tracker, which keeps its
     # pairs as real sector vectors beside its own residents
     tracker_resident, tracker_transient = (
-        jacobian_tracker_bytes(nk_irr, nb, vs, with_exact_jacobian) if with_jacobian_tracker else (0, 0)
+        jacobian_tracker_bytes(nk_irr, nb, vc, with_exact_jacobian) if with_jacobian_tracker else (0, 0)
     )
-    sector_rows = nk_irr * nb**2 * vs
+    sector_rows = nk_irr * nb**2 * vc
     row_core = _giwk_rspace(share_k, nb, vs)  # this rank's mixed rows of a core window
     previous = 0.5 if previous_proposal else 0.0
     # rank 0 also keeps the real-space interactions of both Hartree-Fock terms through the loop
@@ -1538,12 +1538,11 @@ def estimate_peaks(
         m = max(1, chunk_budgets.exact_block)
         n_w = wp if chunk_budgets.exact_window is None else max(1, min(wp, chunk_budgets.exact_window))
         vrg_per_window = chunk_budgets.exact_vrg_per_window
-        window_full = _bubble_block(qi, nb, n_w, vf)
+        window_core, window_full = _bubble_block(qi, nb, n_w, vc), _bubble_block(qi, nb, n_w, vf)
         # the kernel and the inverse core bubble, both three-leg vertices unless recomputed, both susceptibilities
         residents = (2 if vrg_per_window else 4) * _bubble_block(qi, nb, wp, vc) + 2 * _bubble_block(qi, nb, wp, 1)
-        residents += _bubble_block(qi, nb, wp, vs) - _bubble_block(qi, nb, wp, vc)  # the kernel on the sigma box
         carried, sde_transient = column_sde_stream_bytes(
-            nk_irr, nk_tot, nb, niw_core, niv_sigma, n_ranks, qi, m + 1, m, chunk_budgets.exact
+            nk_irr, nk_tot, nb, niw_core, niv_core, n_ranks, qi, m + 1, m, chunk_budgets.exact
         )
         # the window's bubbles beside one round of full-grid columns with its parts' irreducible rows, the received rows
         # and the block of a change's second product, or beside the filter of the bubble of G
@@ -1556,10 +1555,9 @@ def estimate_peaks(
             rounds += max(BUBBLE_ROUND_BYTES, DTYPE_BYTES * nb**4 * vf)
         bubble = scale * (m + 1) * window_full + overhead * max(rounds, (DTYPE_BYTES + 3) * window_full)
         dc, bse = exact_window_stages(qi, nb, n_w, niv_core, niv_full, m, vrg_per_window, overhead)
-        # the kernel responses on the sigma box, which also bound the joins of their shell parts
-        sde = scale * m * _bubble_block(qi, nb, n_w, vs) + overhead * sde_transient
+        sde = scale * m * window_core + overhead * sde_transient
         exact_distributed = scale * residents + overhead * carried + max(bubble, dc, bse, sde)
-        f_dc_vertex, gamma_vertex = _two_fermion_block(1, nb, wp, vf, vc_dc), _two_fermion_block(1, nb, wp, vc)
+        f_dc_vertex, gamma_vertex = _two_fermion_block(1, nb, wp, vf, vc), _two_fermion_block(1, nb, wp, vc)
         # the three local vertices together, or the larger one's window alone when each is loaded per window
         vertices_per_window = chunk_budgets.exact_vertices_per_window
         vertices = scale * (
@@ -1582,7 +1580,7 @@ def estimate_peaks(
         # an in-loop check meets the history, the whole tracker and the core window of the proposal on rank 0's node;
         # the end-of-rung solve comes after the loop, which drops the history and what the tracker reads only in it
         tracker_after_loop = (
-            jacobian_tracker_bytes(nk_irr, nb, vs, True, after_loop=True)[0] if with_jacobian_tracker else 0
+            jacobian_tracker_bytes(nk_irr, nb, vc, True, after_loop=True)[0] if with_jacobian_tracker else 0
         )
         in_loop = history_single + scale * sigma_core + overhead * check
         exact_single = product + max(in_loop, overhead * (tracker_after_loop + arpack))

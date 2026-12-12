@@ -203,20 +203,20 @@ def _mu_and_occupations(state, sigma, mu_start: float, fixed: bool = False) -> f
 def _with_core(sigma, window: np.ndarray):
     """A copy of ``sigma`` whose core window is ``window`` (compressed momentum axis)."""
     out = sigma.copy().compress_q_dimension()
-    niv_sigma = config.box.niv_sigma
-    out.mat[..., out.niv - niv_sigma : out.niv + niv_sigma] = window
+    niv_core = config.box.niv_core
+    out.mat[..., out.niv - niv_core : out.niv + niv_core] = window
     return out
 
 
 def _core(sigma) -> np.ndarray:
     """The core window of ``sigma`` (compressed momentum axis)."""
-    niv_sigma = config.box.niv_sigma
-    return sigma.compress_q_dimension().mat[..., sigma.niv - niv_sigma : sigma.niv + niv_sigma]
+    niv_core = config.box.niv_core
+    return sigma.compress_q_dimension().mat[..., sigma.niv - niv_core : sigma.niv + niv_core]
 
 
 def _sector_maps():
     """The weighted sector maps of the configured loop (see tracker_sector_maps)."""
-    return tracker_sector_maps(config.lattice.k_grid, config.box.niv_sigma, config.sys.n_bands, config.sys.beta)
+    return tracker_sector_maps(config.lattice.k_grid, config.box.niv_core, config.sys.n_bands, config.sys.beta)
 
 
 def _sector(window: np.ndarray) -> np.ndarray:
@@ -451,7 +451,7 @@ def test_kernel_responses_of_a_rank_without_momenta_are_empty():
     jac = ExactJacobian.__new__(ExactJacobian)
     empty = np.zeros((0, 1, 1, 1, 1, 3, 4), dtype=np.complex64)
     jac._gchi0_inv = FourPoint(empty, SpinChannel.DENS, (1, 1, 1), 1, 1, False, has_compressed_q_dimension=True)
-    jac._beta, jac._channels, jac._chi, jac._vrg, jac._shell = 10.0, [], {}, {}, False
+    jac._beta, jac._channels, jac._chi, jac._vrg = 10.0, [], {}, {}
     assert jac._kernel_responses([], (0, 2)) == []
 
 
@@ -1368,7 +1368,6 @@ def _window_operator(case, width: int, per_window: bool = False) -> ExactJacobia
     jac = ExactJacobian.__new__(ExactJacobian)
     u_loc = LocalInteraction(case.u_loc)
     jac._beta, jac._u_loc, jac._vertices_per_window, jac._vertices = config.sys.beta, u_loc, False, {}
-    jac._shell = False
     jac._node_comm, jac._dist = conftest.create_comm_mock(), types.SimpleNamespace(my_size=case.n_q)
     jac._v_nonloc = Interaction(case.v, SpinChannel.NONE, (case.n_q, 1, 1), True)
     stored = np.ascontiguousarray(case.f_dc.transpose(_F_DC[2]))

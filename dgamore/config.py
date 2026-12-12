@@ -432,3 +432,12 @@ self_consistency: SelfConsistencyConfig = SelfConsistencyConfig()
 stabilization: StabilizationConfig = StabilizationConfig()
 eliashberg: EliashbergConfig = EliashbergConfig()
 ana_cont: AnaContConfig = AnaContConfig()
+
+
+def validate_shell_sde() -> None:
+    """Reject Jacobian options with the shell SDE before the run starts."""
+    if box.use_shell_sde and (stabilization.use_jacobian_stabilization or stabilization.use_exact_jacobian):
+        raise ValueError(
+            "box_sizes.use_shell_sde requires both stabilization.use_jacobian_stabilization and "
+            "stabilization.use_exact_jacobian to be False."
+        )
