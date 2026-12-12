@@ -50,9 +50,8 @@ double-counting kernel to the shell column of the padded local full vertex,
 :math:`F_{r}^{\nu'\nu_{\mathrm{s}}} = \gamma^{*}_{r}(\nu')\,W_{r}` with :math:`W_{r} = U_{r} - U_{r}\chi_{r}U_{r}`;
 neither depends on the shell frequency. The local self-energy takes the same unit three-leg vertex on the shell, so
 the noise-removal term :math:`\Sigma_{\mathrm{DMFT}} - \Sigma_{\mathrm{loc}}` there restores the local part of what
-the bosonic box cuts off; without it the :math:`1/\imath\nu` coefficient on the shell falls from :math:`U^{2}/4` to
-about :math:`U^{2}\langle n_{\uparrow}n_{\downarrow}\rangle` at half filling. The DMFT self-energy starts at
-``niv_full``. The self-consistency stores and mixes the self-energy on the whole ``niv_full`` box, and the
+the bosonic box cuts off. The DMFT self-energy starts at ``niv_full``.
+The self-consistency stores and mixes the self-energy on the whole ``niv_full`` box, and the
 self-energy kernel grows by the factor ``niv_full / niv_core``. The local part must run with the switch on, since it
 writes the shell column into ``f_dc_loc``. A non-local step with the switch and a vertex without that column stops
 with an error. Without a shell the frequency range stays unchanged.
