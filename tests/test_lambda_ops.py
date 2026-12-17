@@ -18,7 +18,7 @@ from dgamore.n_point_base import SpinChannel
 import dgamore.config as config
 import dgamore.brillouin_zone as bz
 
-from tests.conftest import FAKE_MPI, p_orbital_hk
+from tests.conftest import FAKE_MPI, p_orbital_hk, run_parallel
 
 
 @pytest.fixture(autouse=True)
@@ -271,8 +271,8 @@ def test_find_lambda_matrix_solution_is_symmetric_feasible_and_off_diagonal():
 
     assert np.allclose(lam, lam.conj().T) and np.allclose(lam, MultiOrbitalLambdaCorrection._exchange(lam))
     assert not np.allclose(lam, np.diag(np.diag(lam)))
-    assert np.linalg.norm(MultiOrbitalLambdaCorrection._residual(chi_qw, lam, s_r, beta, nq)) < 1e-6
-    assert MultiOrbitalLambdaCorrection._static_gap(chi_inv_qw, lam) > 0.0
+    assert np.linalg.norm(MultiOrbitalLambdaCorrection.residual_and_jacobian(chi_qw, lam, s_r, beta, nq)[0]) < 1e-6
+    assert MultiOrbitalLambdaCorrection._static_spectrum(chi_inv_qw, lam).min() > 0.0
 
 
 def test_matrix_jacobian_is_negative_definite_on_allowed_subspace():
@@ -571,6 +571,128 @@ def test_find_lambda_matrix_ignores_a_static_pole_between_the_atoms():
     assert np.allclose(lam, lambda_star, atol=1e-6)
 
 
+def _fold_toy(target: float) -> tuple[np.ndarray, np.ndarray]:
+    """One band, one momentum, w in (-1, 0, 1): a static susceptibility -1 (a crossed static pole) and a complex pair
+    at w = +-1. Its corrected sum rises from zero mass to a maximum near 0.25 and decreases again towards the pole."""
+    z = -0.48 + 0.98j
+    return np.array([1 / np.conj(z), -1.0, 1 / z]).reshape(1, 3, 1, 1), np.array([[target]], dtype=np.complex128)
+
+
+def _toy_sum(chi_qw: np.ndarray, lam: float) -> float:
+    return float((1.0 / (1.0 / chi_qw[0, :, 0, 0] + lam)).sum().real)
+
+
+def test_find_lambda_matrix_without_positivity_continues_past_a_fold():
+    """Without positivity the solve starts at zero mass. The Newton direction there points to the side whose sum folds
+    below the target, so only the continuation reaches the root behind the start, and the static eigenvalue keeps its
+    negative sign."""
+    chi_qw, s_r = _fold_toy(-1.77)
+    slope = (_toy_sum(chi_qw, 1e-6) - _toy_sum(chi_qw, -1e-6)) / 2e-6
+    assert slope * (-1.77 - _toy_sum(chi_qw, 0.0)) > 0.0  # Newton from zero heads for a positive mass
+    assert max(_toy_sum(chi_qw, lam) for lam in np.linspace(0.0, 0.99, 1000)) < -1.77  # where no root is
+
+    lam = MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_qw, s_r, 1.0, 1, positive=False)
+
+    assert np.isclose(lam[0, 0].real, -0.27841, atol=1e-4) and abs(_toy_sum(chi_qw, lam[0, 0].real) + 1.77) < 1e-6
+    assert -1.0 + lam[0, 0].real < 0.0
+    with pytest.raises(RuntimeError, match="did not converge"):  # no root above the feasibility bound
+        MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_qw, s_r, 1.0, 1)
+
+
+def test_find_lambda_matrix_without_positivity_raises_when_no_root_keeps_the_inertia():
+    """A target above every sum that keeps the static sign leaves both orientations of the continuation without a
+    root: it raises and says how far the continuation got."""
+    chi_qw, s_r = _fold_toy(5.0)
+
+    with pytest.raises(RuntimeError, match="did not converge.*continuation from zero mass reached t = "):
+        MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_qw, s_r, 1.0, 1, positive=False)
+
+
+def test_find_lambda_matrix_without_positivity_finds_the_positive_root_of_a_positive_susceptibility():
+    """For a positive definite static susceptibility the kept inertia is positivity: the continuation from zero mass
+    recovers the planted mass the positive solve finds."""
+    beta, nq, nw, n_bands = 5.0, 6, 5, 2
+    chi_inv_qw = _synthetic_chi_inv_qw(n_bands, nq, nw)
+    a = np.random.default_rng(1).standard_normal((n_bands**2, n_bands**2))
+    lambda_star = _exchange_even(0.3 * 0.5 * (a + a.T))
+    s_r = np.linalg.inv(chi_inv_qw + lambda_star).sum(axis=(0, 1)).real / (beta * nq)
+    chi_qw = _synthetic_chi_qw(n_bands, nq, nw)
+
+    lam = MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_qw, s_r, beta, nq, positive=False)
+
+    assert np.allclose(lam, lambda_star, atol=1e-4)
+    assert np.allclose(lam, MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_qw, s_r, beta, nq), atol=1e-4)
+
+
+def test_residual_on_the_on_site_pairs_is_the_block_of_the_full_residual():
+    """With the mass on the on-site pairs of two atoms, the residual and Jacobian of the susceptibility cut to those
+    pairs (the pairs of both atoms together, the block between them kept), as find_lambda_matrix cuts it once per
+    solve, are the on-site blocks of the uncut ones."""
+    beta, nq, nw = 5.0, 6, 3
+    chi_qw = _synthetic_chi_qw(4, nq, nw, seed=3)
+    rng = np.random.default_rng(4)
+    pair_atom = np.where(np.array([0, 0, 1, 1])[:, None] == np.array([0, 0, 1, 1])[None, :], [0, 0, 1, 1], -1).ravel()
+    pairs = np.flatnonzero(pair_atom >= 0)
+    on_site = (pair_atom[:, None] == pair_atom[None, :]) & (pair_atom[:, None] >= 0)
+    a = rng.standard_normal((16, 16))
+    lam = np.where(on_site, 0.2 * (a + a.T), 0.0).astype(np.complex128)
+    s_r = rng.standard_normal((16, 16)) + 0j
+    cut = np.ix_(pairs, pairs)
+
+    g, jac = MultiOrbitalLambdaCorrection.residual_and_jacobian(chi_qw, lam, s_r, beta, nq)
+    g_cut, jac_cut = MultiOrbitalLambdaCorrection.residual_and_jacobian(
+        chi_qw[:, :, pairs[:, None], pairs[None, :]], lam[cut], s_r[cut], beta, nq
+    )
+
+    assert np.allclose(g_cut, g[cut], atol=1e-13)
+    assert np.allclose(jac_cut, jac[np.ix_(pairs, pairs, pairs, pairs)], atol=1e-13)
+
+
+def _evaluations() -> int:
+    """The sum-rule evaluation count of the last converged matrix solve, from its log line."""
+    message = [c.args[0] for c in config.logger.info.call_args_list if "converged after" in c.args[0]][-1]
+    return int(message.split("converged after ")[1].split()[0])
+
+
+@pytest.mark.parametrize("positive", [True, False])
+def test_warm_start_lands_on_the_cold_root_of_a_positive_susceptibility(positive):
+    """Where the kept inertia is positive definite the root is unique: the solve of a perturbed susceptibility from the
+    previous mass finds the root of the cold start, in fewer evaluations, for either start."""
+    beta, nq, nw, n_bands = 5.0, 6, 5, 2
+    a = np.random.default_rng(1).standard_normal((n_bands**2, n_bands**2))
+    lambda_star = _exchange_even(0.3 * 0.5 * (a + a.T))
+    chi_inv_qw = _synthetic_chi_inv_qw(n_bands, nq, nw)
+    s_r = np.linalg.inv(chi_inv_qw + lambda_star).sum(axis=(0, 1)).real / (beta * nq)
+    warm = {}
+    MultiOrbitalLambdaCorrection.find_lambda_matrix(
+        np.linalg.inv(chi_inv_qw), s_r, beta, nq, positive=positive, warm=warm
+    )
+    chi_next = np.linalg.inv(chi_inv_qw + 0.02 * np.eye(n_bands**2))
+
+    cold = MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_next, s_r, beta, nq, positive=positive)
+    cold_evaluations = _evaluations()
+    lam = MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_next, s_r, beta, nq, positive=positive, warm=warm)
+
+    assert np.allclose(lam, cold, atol=1e-5)  # both within the residual tolerance of the one root
+    assert _evaluations() < cold_evaluations
+    assert "(Newton from the previous mass)" in config.logger.info.call_args_list[-1].args[0]
+    assert np.array_equal(warm["mass"], lam)
+
+
+def test_warm_start_with_indefinite_inertia_runs_the_cold_continuation():
+    """Where the kept inertia is indefinite the roots are not unique, so a warm state changes nothing: the solve runs
+    the continuation from zero mass and returns its root bit for bit."""
+    chi_qw, s_r = _fold_toy(-1.77)
+    cold = MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_qw, s_r, 1.0, 1, positive=False)
+    warm = {"mass": -cold}  # an admissible wrong start
+
+    lam = MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_qw, s_r, 1.0, 1, positive=False, warm=warm)
+
+    assert np.array_equal(lam, cold)
+    assert "(continuation)" in config.logger.info.call_args_list[-1].args[0]
+    assert np.array_equal(warm["mass"], cold)
+
+
 def test_multiorbital_perform_single_matches_single_band_for_magn():
     """For the cleanly-converging magnetic channel the No=1 matrix correction equals the scalar LambdaCorrection."""
     config.lattice.k_grid = bz.KGrid(nk=(4, 4, 1), symmetries=bz.two_dimensional_square_symmetries())
@@ -680,9 +802,9 @@ def test_multiorbital_perform_loads_target_writes_lambda_and_corrects(tmp_path):
     config.output.output_path = str(tmp_path)
 
     chi_before = load_four_point("spch", "chi_phys_q_magn_before_lambda", SpinChannel.MAGN)
-    corrected = MultiOrbitalLambdaCorrection.perform(chi_before, quiet=False)
+    corrected, mass = MultiOrbitalLambdaCorrection.perform(chi_before, quiet=False)
 
-    assert corrected.channel == SpinChannel.MAGN
+    assert corrected.channel == SpinChannel.MAGN and mass.channel == SpinChannel.MAGN
     lambda_file = tmp_path / "lambda_trial.txt"
     assert lambda_file.exists()
     assert "lambda_magn_fro" in lambda_file.read_text()
@@ -697,9 +819,9 @@ def test_multiorbital_perform_type_sp_returns_the_density_channel_unchanged(monk
 
     with monkeypatch.context() as mp:
         mp.setattr(LocalFourPoint, "load", load)
-        result = MultiOrbitalLambdaCorrection.perform(chi)
+        result, mass = MultiOrbitalLambdaCorrection.perform(chi)
 
-    assert result is chi and np.array_equal(result.mat, before)
+    assert result is chi and np.array_equal(result.mat, before) and mass is None
     load.assert_not_called()
 
 
@@ -712,7 +834,7 @@ def test_multiorbital_perform_type_sp_matches_the_single_band_sp_reference():
     config.output.output_path = f"{os.path.dirname(os.path.abspath(__file__))}/test_data/lambda_correction/sp"
 
     chi_before = load_four_point("sp", "chi_phys_q_magn_before_lambda", SpinChannel.MAGN)
-    corrected = MultiOrbitalLambdaCorrection.perform(chi_before, quiet=True)
+    corrected, _ = MultiOrbitalLambdaCorrection.perform(chi_before, quiet=True)
 
     assert np.allclose(corrected.mat, load_four_point("sp", "chi_phys_q_magn", SpinChannel.MAGN).mat, atol=1e-4)
 
@@ -749,9 +871,11 @@ def test_multiorbital_perform_type_sp_takes_up_the_sum_rule_residual_of_the_dens
         local = MagicMock(side_effect=lambda path, channel, **kw: _local_chi_with_sum(targets[channel], channel, beta))
         mp.setattr(LocalFourPoint, "load", local)
         mp.setattr(FourPoint, "load", MagicMock(return_value=chi_dens.copy()))
-        corrected = MultiOrbitalLambdaCorrection.perform(chi_magn, quiet=True)
+        corrected, mass = MultiOrbitalLambdaCorrection.perform(chi_magn, quiet=True)
 
     assert np.allclose(corrected.to_full_niw_range().to_compound_indices().mat, expected, atol=1e-5)
+    # the mass in the layout of an interaction: compound rows (o1 o2), columns (o4 o3)
+    assert np.allclose(mass.mat.transpose(0, 1, 3, 2).reshape(4, 4), lambda_star, atol=1e-4)
 
 
 def test_multiorbital_perform_raises_on_unknown_type():
@@ -762,11 +886,13 @@ def test_multiorbital_perform_raises_on_unknown_type():
 
 
 def test_density_diagonal_sum_reduces_to_frequency_sum_for_q_constant_chi():
-    """C_{r;a} = (1/(beta N_q)) sum_qw chi_aaaa reduces to (1/beta) sum_w chi_aaaa when chi is momentum-constant."""
+    """C_{r;a} = (1/(beta N_q)) sum_qw chi_aaaa reduces to (1/beta) sum_w chi_aaaa when chi is momentum-constant (real
+    and even in omega, so chi(-w) = chi(w)^dagger as for a susceptibility)."""
     config.lattice.k_grid = bz.KGrid(nk=(4, 4, 1), symmetries=bz.two_dimensional_square_symmetries())
     config.sys.beta = 5.0
     n_irr, nw, n_bands = config.lattice.k_grid.irrk_count.shape[0], 5, 2
     single_q = np.random.default_rng(3).standard_normal((n_bands, n_bands, n_bands, n_bands, nw)) + 0.5
+    single_q = 0.5 * (single_q + single_q[..., ::-1])
     mat = np.broadcast_to(single_q, (n_irr, *single_q.shape)).astype(np.complex128).copy()
     chi = FourPoint(
         mat, SpinChannel.DENS, nq=(4, 4, 1), num_wn_dimensions=1, num_vn_dimensions=0, has_compressed_q_dimension=True
@@ -886,7 +1012,7 @@ def test_multiorbital_perform_quiet_writes_nothing_and_skips_pauli(monkeypatch, 
     pauli = MagicMock()
     with monkeypatch.context() as mp:
         mp.setattr(MultiOrbitalLambdaCorrection, "_log_pauli_diagnostic", pauli)
-        corrected = MultiOrbitalLambdaCorrection.perform(chi_before, quiet=True)
+        corrected, _ = MultiOrbitalLambdaCorrection.perform(chi_before, quiet=True)
 
     assert corrected.channel == SpinChannel.MAGN
     assert not (tmp_path / "lambda_trial.txt").exists()
@@ -991,6 +1117,95 @@ def test_expand_compound_slice_matches_object_map_and_commutes_with_inversion():
 
 
 @pytest.mark.parametrize("auto", [False, True])
+def test_group_wise_sum_matches_the_expanded_full_bz_sum_for_any_mass(auto):
+    """The group-wise momentum sum on the wedge gives the residual and Jacobian of the explicitly expanded full-BZ
+    stack, also for a mass no group leaves invariant (rotated per group, antiunitary members conjugated)."""
+    beta, n_bands = 5.0, 2
+    grid = _synthetic_auto_grid() if auto else bz.KGrid(nk=(4, 4, 1), symmetries=bz.two_dimensional_square_symmetries())
+    irr = _chi_on_grid(grid, n_bands, 2, seed=9).to_compound_indices().mat.astype(np.complex128)
+    full = np.stack(
+        [MultiOrbitalLambdaCorrection._expand_compound_slice_to_full_bz(irr[:, w], grid) for w in range(irr.shape[1])],
+        axis=1,
+    )
+    rng = np.random.default_rng(10)
+    a = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))
+    lam, s_r = 0.3 * (a + a.conj().T), np.zeros((4, 4), dtype=np.complex128)
+    star = MultiOrbitalLambdaCorrection._momentum_star(grid, irr.shape[0])
+
+    g, jac = MultiOrbitalLambdaCorrection.residual_and_jacobian(irr, lam, s_r, beta, grid.nk_tot, star)
+    g_full, jac_full = MultiOrbitalLambdaCorrection.residual_and_jacobian(full, lam, s_r, beta, grid.nk_tot)
+
+    assert len(star) == (3 if auto else 1)
+    assert np.allclose(g, g_full, atol=1e-13)
+    assert np.allclose(jac, jac_full, atol=1e-13)
+
+
+def _completed_by_conjugation(half: np.ndarray) -> np.ndarray:
+    """The full bosonic range [-niw, niw] of a compound stack holding w >= 0 (static first), the w < 0 half built as
+    C(-w) = C(w)^dagger, as to_full_niw_range_by_conjugation builds it."""
+    negative = np.conj(np.swapaxes(half[:, :0:-1], -1, -2))
+    return np.concatenate([negative, half], axis=1)
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_half_range_residual_and_jacobian_match_the_conjugation_completed_full_range(auto):
+    """On the w >= 0 half the residual and Jacobian equal those of the full range completed by C(-w) = C(w)^dagger,
+    for complex blocks, a non-Hermitian static slice and a group-wise sum with antiunitary members."""
+    beta = 5.0
+    grid = _synthetic_auto_grid() if auto else bz.KGrid(nk=(4, 4, 1), symmetries=bz.two_dimensional_square_symmetries())
+    rng = np.random.default_rng(12)
+    n_irr = grid.irrk_count.shape[0]
+    half = 0.1 * (rng.standard_normal((n_irr, 3, 4, 4)) + 1j * rng.standard_normal((n_irr, 3, 4, 4)))
+    a = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))
+    lam, s_r = 0.3 * (a + a.conj().T), rng.standard_normal((4, 4)) + 0j
+    star = MultiOrbitalLambdaCorrection._momentum_star(grid, n_irr)
+
+    g, jac = MultiOrbitalLambdaCorrection.residual_and_jacobian(
+        half, lam, s_r, beta, grid.nk_tot, star, half_range=True
+    )
+    g_full, jac_full = MultiOrbitalLambdaCorrection.residual_and_jacobian(
+        _completed_by_conjugation(half), lam, s_r, beta, grid.nk_tot, star
+    )
+
+    assert np.allclose(g, g_full, rtol=0.0, atol=1e-13)
+    assert np.allclose(jac, jac_full, rtol=0.0, atol=1e-13)
+
+
+def _complex_chi_inv_half(n_irr: int, nw_half: int, seed: int) -> np.ndarray:
+    """A complex inverse susceptibility on w >= 0 whose conjugation completion is H + (1.5 w)^2 + i w K at every w,
+    with H Hermitian positive definite and K Hermitian (a positive susceptibility with complex orbital structure)."""
+    rng = np.random.default_rng(seed)
+    out = np.empty((n_irr, nw_half + 1, 4, 4), dtype=np.complex128)
+    for q in range(n_irr):
+        a, k = (rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4)) for _ in range(2))
+        h, k = 0.5 * (a + a.conj().T) + 7.0 * np.eye(4), 0.5 * (k + k.conj().T)
+        for w in range(nw_half + 1):
+            out[q, w] = h + (1.5 * w) ** 2 * np.eye(4) + 1j * w * k
+    return out
+
+
+@pytest.mark.parametrize("positive", [True, False])
+def test_find_lambda_matrix_on_the_half_range_matches_the_full_range(positive):
+    """The solve on the w >= 0 half finds the mass of the solve on the conjugation-completed full range, from either
+    start, with the static slice taken from the start of the half."""
+    beta, nq = 5.0, 6
+    chi_half = np.linalg.inv(_complex_chi_inv_half(nq, 2, seed=13))
+    chi_full = _completed_by_conjugation(chi_half)
+    a = np.random.default_rng(14).standard_normal((4, 4))
+    lambda_star = _exchange_even(0.2 * 0.5 * (a + a.T))
+    s_r = np.linalg.inv(np.linalg.inv(chi_full) + lambda_star).sum(axis=(0, 1)) / (beta * nq)
+    s_r = 0.5 * (s_r + s_r.conj().T)
+
+    lam_full = MultiOrbitalLambdaCorrection.find_lambda_matrix(chi_full, s_r, beta, nq, positive=positive)
+    lam_half = MultiOrbitalLambdaCorrection.find_lambda_matrix(
+        chi_half, s_r, beta, nq, positive=positive, half_range=True
+    )
+
+    assert np.allclose(lam_half, lam_full, rtol=0.0, atol=1e-10)
+    assert np.allclose(lam_half, lambda_star, atol=1e-5)
+
+
+@pytest.mark.parametrize("auto", [False, True])
 def test_find_lambda_matrix_ibz_resident_matches_full_bz_reference(auto):
     """The IBZ-resident calibration yields the same mass as the full-BZ-stack path (c64-noise level on auto grids)."""
     beta, n_bands = 5.0, 2
@@ -1039,41 +1254,8 @@ def _sum_rule_value(chi_r_mat: np.ndarray, lambda_: float) -> complex:
     return (config.lattice.k_grid.irrk_count[:, None] * chi_lam).sum() / config.sys.beta / config.lattice.k_grid.nk_tot
 
 
-def test_lambda_branch_of_a_positive_susceptibility_is_the_static_bound_and_infinity():
-    """An everywhere-positive susceptibility places no pole above its static bound, so the branch is open upward."""
-    chi = _healthy_chi_qw()
-
-    lambda_lo, lambda_hi = LambdaCorrection.get_lambda_branch(chi)
-
-    assert np.allclose(lambda_lo, LambdaCorrection.get_lambda_start(chi), atol=1e-6)
-    assert np.allclose(lambda_lo, -1.0 / 0.13, atol=1e-5) and lambda_hi == np.inf
-
-
-def test_lambda_branch_closes_at_the_next_pole_above_the_static_bound():
-    """The -3.25 entry at w1 closes the branch, while the near-zero negative tail entries leave it far above."""
-    chi = _healthy_chi_qw()
-    chi[0, 1] = -3.25
-    chi[1:, 0] = -1e-4
-
-    lambda_lo, lambda_hi = LambdaCorrection.get_lambda_branch(chi)
-
-    assert np.allclose(lambda_lo, LambdaCorrection.get_lambda_start(chi), atol=1e-6)
-    assert np.allclose(lambda_hi, 1.0 / 3.25, atol=1e-6)
-
-
-def test_lambda_branch_starts_at_the_pole_of_a_finite_frequency_entry_above_the_static_maximum():
-    """A positive chi(q, w1) above max_q chi(q, 0) lifts the lower end of the branch to its own pole -1/chi."""
-    chi = _healthy_chi_qw()
-    chi[2, [1, 3]] = 0.2
-
-    lambda_lo, lambda_hi = LambdaCorrection.get_lambda_branch(chi)
-
-    assert LambdaCorrection.get_lambda_start(chi) < -6.0
-    assert np.allclose(lambda_lo, -1.0 / 0.2, atol=1e-6) and lambda_hi == np.inf
-
-
 def test_find_lambda_bounded_finds_the_same_root_as_find_lambda_on_a_healthy_susceptibility(monkeypatch):
-    """On an everywhere-positive susceptibility the bracketed search and the Newton search find the same lambda."""
+    """On an everywhere-positive susceptibility the scanned search and the Newton search find the same lambda."""
     _sum_rule_config(monkeypatch)
     chi = _healthy_chi_qw()
     target = _sum_rule_value(chi, 2.0)
@@ -1085,7 +1267,7 @@ def test_find_lambda_bounded_finds_the_same_root_as_find_lambda_on_a_healthy_sus
 
 
 def test_find_lambda_bounded_reproduces_the_newton_root_on_the_test_susceptibility(monkeypatch):
-    """On the shipped susceptibility the anchored branch carries the Newton root and the bracketed search finds it."""
+    """On the shipped susceptibility the first root above the static bound is the Newton root."""
     logger = _sum_rule_config(monkeypatch)
     chi = load_four_point("spch", "chi_phys_q_magn_before_lambda", SpinChannel.MAGN).to_full_niw_range()
     chi_mat = chi.compress_q_dimension().mat.squeeze()
@@ -1095,43 +1277,69 @@ def test_find_lambda_bounded_reproduces_the_newton_root_on_the_test_susceptibili
 
     lambda_bounded, is_fallback = LambdaCorrection.find_lambda_bounded(chi_mat, target)
 
-    assert np.allclose(LambdaCorrection.get_lambda_branch(chi_mat), (4.104309, 4.403052), atol=1e-6)
     assert np.allclose(lambda_bounded, lambda_newton, atol=1e-6) and np.allclose(lambda_bounded, 4.328781, atol=1e-6)
     assert np.allclose(_sum_rule_value(chi_mat, lambda_bounded), target, atol=1e-7)
     assert logger.warning.call_count == 0 and not is_fallback
 
 
 def test_find_lambda_bounded_converges_with_a_negative_finite_frequency_entry(monkeypatch):
-    """A negative chi at w1 closes the branch above the static bound and the search recovers the target's lambda."""
+    """A negative chi at w1 places a pole above the static bound and the first root below it is the target's lambda."""
     _sum_rule_config(monkeypatch)
     chi = _healthy_chi_qw()
     chi[0, 1] = -3.25
     chi[1:, 0] = -1e-4
     target = _sum_rule_value(chi, 0.2)
-    lambda_lo, lambda_hi = LambdaCorrection.get_lambda_branch(chi)
 
-    lambda_bounded, _ = LambdaCorrection.find_lambda_bounded(chi, target)
+    lambda_bounded, is_fallback = LambdaCorrection.find_lambda_bounded(chi, target)
 
-    assert np.allclose((lambda_lo, lambda_hi), (LambdaCorrection.get_lambda_start(chi), 1.0 / 3.25), atol=1e-6)
-    assert lambda_lo < lambda_bounded < lambda_hi and np.allclose(lambda_bounded, 0.2, atol=1e-6)
+    assert np.allclose(lambda_bounded, 0.2, atol=1e-6) and not is_fallback
     assert np.allclose(_sum_rule_value(chi, lambda_bounded), target, atol=1e-7)
 
 
-def test_find_lambda_bounded_keeps_chi_positive_when_chi_at_w1_exceeds_the_static_maximum(monkeypatch):
-    """With chi(q, w1) above max_q chi(q, 0) the cold and warm-started searches return the root above its pole."""
+def test_find_lambda_bounded_with_chi_at_w1_above_the_static_maximum_finds_the_newton_root_for_any_previous(
+    monkeypatch,
+):
+    """chi(q, w1) above max_q chi(q, 0) adds a pole above the static bound; the first root below it is always taken."""
     _sum_rule_config(monkeypatch)
     chi = _healthy_chi_qw()
     chi[2, [1, 3]] = 0.2
     target = _sum_rule_value(chi, -2.0)
+    lambda_newton = LambdaCorrection.find_lambda(chi, target)
 
     for previous in (None, -6.0, -1.0, 3.0):
         result, is_fallback = LambdaCorrection.find_lambda_bounded(chi, target, previous)
-        assert np.allclose(result, -2.0, atol=1e-6) and not is_fallback
-        assert LambdaCorrection.apply_lambda(chi.astype(np.complex128), result).real.min() > 0.0
+        assert np.allclose(result, lambda_newton, atol=1e-6) and not is_fallback
+    assert np.allclose(lambda_newton, -6.991716, atol=1e-6)
 
 
-def test_find_lambda_bounded_on_the_shipped_density_chi_keeps_its_positive_entries_positive(monkeypatch):
-    """The shipped density chi tops its static maximum at finite w, and the root found keeps those entries positive."""
+def test_find_lambda_bounded_finds_the_root_below_the_real_part_bound_of_a_near_imaginary_entry(monkeypatch):
+    """A near-imaginary chi(q, w1) whose -Re(1/chi) lies above the root places no pole there, so the root is found."""
+    _sum_rule_config(monkeypatch)
+    chi = _healthy_chi_qw()
+    chi[2, [1, 3]] = 1e-7 + 3e-3j
+    target = _sum_rule_value(chi, -5.0)
+
+    lambda_bounded, is_fallback = LambdaCorrection.find_lambda_bounded(chi, target)
+
+    assert -(1.0 / chi[2, 1].astype(np.complex128)).real > -5.0
+    assert np.allclose(lambda_bounded, -5.0, atol=1e-6) and not is_fallback
+
+
+def test_find_lambda_bounded_finds_the_root_above_the_real_part_pole_of_a_complex_negative_entry(monkeypatch):
+    """A complex negative chi(q, w1) has its -1/Re(chi) below the root but no pole there, so the scan passes it."""
+    _sum_rule_config(monkeypatch)
+    chi = 40.0 * _healthy_chi_qw()
+    chi[0, 1] = -4.0 - 1.5j
+    target = _sum_rule_value(chi, 0.6)
+
+    lambda_bounded, is_fallback = LambdaCorrection.find_lambda_bounded(chi, target)
+
+    assert LambdaCorrection.get_lambda_start(chi) < -1.0 / chi[0, 1].real < 0.6
+    assert np.allclose(lambda_bounded, 0.6, atol=1e-6) and not is_fallback
+
+
+def test_find_lambda_bounded_on_the_shipped_density_chi_finds_the_first_root_above_the_static_bound(monkeypatch):
+    """The shipped density chi, where the Newton search stalls at the static bound, gets its first root above it."""
     _sum_rule_config(monkeypatch)
     chi = load_four_point("spch", "chi_phys_q_dens_before_lambda", SpinChannel.DENS).to_full_niw_range()
     chi_mat = chi.compress_q_dimension().mat.squeeze()
@@ -1140,14 +1348,14 @@ def test_find_lambda_bounded_on_the_shipped_density_chi_keeps_its_positive_entri
 
     lambda_bounded, is_fallback = LambdaCorrection.find_lambda_bounded(chi_mat, target)
 
-    corrected = LambdaCorrection.apply_lambda(chi_mat.astype(np.complex128), lambda_bounded)
-    assert np.allclose(LambdaCorrection.get_lambda_branch(chi_mat), (-2.828323, 0.620394), atol=1e-6)
-    assert np.allclose(lambda_bounded, -1.214291, atol=1e-6) and not is_fallback
-    assert np.all(corrected.real[chi_mat.real > 0.0] > 0.0) and config.logger.warning.call_count == 0
+    assert np.allclose(LambdaCorrection.get_lambda_start(chi_mat), -37.450339, atol=1e-5)
+    assert np.allclose(lambda_bounded, -4.313829, atol=1e-6) and not is_fallback
+    assert np.allclose(_sum_rule_value(chi_mat, lambda_bounded), target, atol=1e-7)
+    assert config.logger.warning.call_count == 0
 
 
-def test_find_lambda_bounded_warm_start_returns_the_same_root(monkeypatch):
-    """A previous lambda inside or outside the branch halves the bracket without moving the root."""
+def test_find_lambda_bounded_returns_the_same_root_for_any_previous_lambda(monkeypatch):
+    """A previous lambda only serves the no-root fallback and never moves the root found."""
     _sum_rule_config(monkeypatch)
     chi = _healthy_chi_qw()
     target = _sum_rule_value(chi, 2.0)
@@ -1161,10 +1369,10 @@ def test_find_lambda_bounded_warm_start_returns_the_same_root(monkeypatch):
 @pytest.mark.parametrize(
     "previous, expected, message", [(None, 0.0, "zero (no correction)"), (0.5, 0.5, "previous iteration's lambda")]
 )
-def test_find_lambda_bounded_without_a_sign_change_keeps_a_genuine_previous_lambda_or_zero_inside_the_branch(
+def test_find_lambda_bounded_without_a_sign_change_keeps_a_genuine_previous_lambda_or_zero_above_the_static_bound(
     monkeypatch, previous, expected, message
 ):
-    """An unreachable target falls back to a genuine previous lambda inside the branch, else to zero, and warns."""
+    """An unreachable target falls back to a genuine previous lambda above the static bound, else to zero, and warns."""
     logger = _sum_rule_config(monkeypatch)
     chi = _healthy_chi_qw()
 
@@ -1175,32 +1383,27 @@ def test_find_lambda_bounded_without_a_sign_change_keeps_a_genuine_previous_lamb
 
 
 def test_find_lambda_bounded_without_a_sign_change_and_no_previous_keeps_lower_end_plus_delta_above_zero(monkeypatch):
-    """An unreachable target on a branch entirely above zero falls back to the lower end plus delta."""
+    """An unreachable target with the static bound above zero falls back to the bound plus delta."""
     logger = _sum_rule_config(monkeypatch)
     chi = _healthy_chi_qw()
     chi[0, 2] = -0.05
 
     result, is_fallback = LambdaCorrection.find_lambda_bounded(chi, 1e12 + 0j)
 
-    lambda_lo, lambda_hi = LambdaCorrection.get_lambda_branch(chi)
-    assert lambda_lo > 0.0 and lambda_hi == np.inf
-    assert np.isclose(result, lambda_lo + 0.1, atol=1e-6) and is_fallback
+    lambda_lo = LambdaCorrection.get_lambda_start(chi)
+    assert lambda_lo > 0.0 and np.isclose(result, lambda_lo + 0.1, atol=1e-6) and is_fallback
     assert "lower end plus delta" in logger.warning.call_args_list[0].args[0]
 
 
-def test_find_lambda_bounded_gives_up_after_the_bracket_doublings_on_an_open_branch(monkeypatch):
-    """A residual that never turns negative on an open branch exhausts the doublings and takes the no-root fallback."""
+def test_find_lambda_bounded_without_a_sign_change_within_the_scan_keeps_zero(monkeypatch):
+    """A residual that never turns negative within the scan's reach takes the no-root fallback with one warning."""
     logger = _sum_rule_config(monkeypatch)
     chi = _healthy_chi_qw()
 
-    with monkeypatch.context() as mp:
-        mp.setattr(LambdaCorrection, "_MAX_BRACKET_DOUBLINGS", 5)
-        result, is_fallback = LambdaCorrection.find_lambda_bounded(chi, -1.0 + 0.0j)
+    result, is_fallback = LambdaCorrection.find_lambda_bounded(chi, -1.0 + 0.0j)
 
     assert result == 0.0 and is_fallback
-    warnings = [call.args[0] for call in logger.warning.call_args_list]
-    assert len(warnings) == 2 and "could not bracket the sum-rule root" in warnings[0]
-    assert "keeping zero (no correction)" in warnings[1]
+    assert logger.warning.call_count == 1 and "keeping zero (no correction)" in logger.warning.call_args.args[0]
 
 
 def test_perform_single_never_stores_a_fallback_lambda_as_the_previous_one(monkeypatch):
@@ -1218,27 +1421,11 @@ def test_perform_single_never_stores_a_fallback_lambda_as_the_previous_one(monke
     assert lambda_previous == {"magn": 0.7}
 
 
-def test_find_lambda_bounded_falls_back_to_the_branch_midpoint_when_the_previous_lambda_is_outside_it(monkeypatch):
-    """A previous lambda past the pole on a branch narrower than delta falls back to the branch midpoint."""
-    logger = _sum_rule_config(monkeypatch)
-    chi = np.full((6, 3), 0.3, dtype=np.complex128)
-    chi[:, 1] = 0.5
-    chi[5, 1] = -0.2
-    chi[0, 0] = -1.0 / 5.05
-    lambda_lo, lambda_hi = LambdaCorrection.get_lambda_branch(chi)
-
-    result, is_fallback = LambdaCorrection.find_lambda_bounded(chi, -1e6 + 0j, lambda_previous=100.0)
-
-    assert np.isclose(lambda_hi - lambda_lo, 0.05, atol=1e-6)
-    assert np.isclose(result, 0.5 * (lambda_lo + lambda_hi), atol=1e-4) and is_fallback
-    assert "branch midpoint" in logger.warning.call_args_list[0].args[0]
-
-
 @pytest.mark.parametrize("per_iteration", [False, True], ids=["one_shot", "per_iteration"])
 def test_perform_routes_the_one_shot_to_find_lambda_and_the_per_iteration_path_to_the_bounded_finder(
     monkeypatch, per_iteration
 ):
-    """The one-shot correction keeps the Newton search; a previous-lambda dict routes it to the bracketed search."""
+    """The one-shot correction keeps the Newton search; a previous-lambda dict routes it to the scanned search."""
     _spch_perform_config(monkeypatch)
     chi = load_four_point("spch", "chi_phys_q_magn_before_lambda", SpinChannel.MAGN)
     plain, bounded = MagicMock(return_value=1.0), MagicMock(return_value=(2.0, False) if per_iteration else 2.0)
@@ -1252,3 +1439,113 @@ def test_perform_routes_the_one_shot_to_find_lambda_and_the_per_iteration_path_t
     assert (plain.call_count, bounded.call_count) == ((0, 1) if per_iteration else (1, 0))
     if per_iteration:
         assert bounded.call_args.args[2] is None and kwargs["lambda_previous"] == {"magn": 2.0}
+
+
+def _rows(n: int, size: int, rank: int) -> np.ndarray:
+    """A contiguous run of the wedge momenta per rank, in rank order (as the q distributor hands them out)."""
+    return np.array_split(np.arange(n), size)[rank]
+
+
+@pytest.mark.parametrize("auto, positive", [(False, True), (True, True), (True, False)])
+def test_find_lambda_matrix_on_ranks_matches_the_single_process_solve(auto, positive):
+    """Spread over three ranks, each holding a contiguous run of the wedge momenta (one rank none on the auto grid),
+    the solve returns the mass of the single-process solve on every rank, in the same number of evaluations."""
+    beta = 5.0
+    grid = _synthetic_auto_grid() if auto else bz.KGrid(nk=(4, 4, 1), symmetries=bz.two_dimensional_square_symmetries())
+    irr = _chi_on_grid(grid, 2, 2, seed=7).to_half_niw_range().to_compound_indices().mat.astype(np.complex128)
+    star = MultiOrbitalLambdaCorrection._momentum_star(grid, irr.shape[0])
+    a = np.random.default_rng(8).standard_normal((4, 4))
+    lambda_star = _exchange_even(0.2 * 0.5 * (a + a.T))
+    s_r = MultiOrbitalLambdaCorrection.residual_and_jacobian(
+        irr, lambda_star, np.zeros((4, 4)), beta, grid.nk_tot, star, jacobian=False, half_range=True
+    )[0]
+    kwargs = dict(q_grid=grid, positive=positive, half_range=True)
+    reference = MultiOrbitalLambdaCorrection.find_lambda_matrix(irr, s_r, beta, grid.nk_tot, **kwargs)
+    evaluations = _evaluations()
+
+    def rank(comm, r):
+        rows = _rows(irr.shape[0], 3, r)
+        return MultiOrbitalLambdaCorrection.find_lambda_matrix(irr[rows], s_r, beta, grid.nk_tot, comm=comm, **kwargs)
+
+    _, masses = run_parallel(3, rank)
+
+    assert all(np.array_equal(mass, masses[0]) for mass in masses)
+    assert np.allclose(masses[0], reference, rtol=0.0, atol=1e-12)
+    assert _evaluations() == evaluations
+
+
+def test_a_failed_solve_on_ranks_raises_on_every_rank():
+    """A solve that ends without a root raises rank 0's error on every rank, so no rank waits for the others."""
+    beta, nq, nw = 5.0, 6, 5
+    chi_qw = _synthetic_chi_qw(2, nq, nw)
+    s_r = np.linalg.inv(_synthetic_chi_inv_qw(2, nq, nw) + 0.3 * np.eye(4)).sum(axis=(0, 1)).real / (beta * nq)
+    half = chi_qw[:, nw // 2 :]
+
+    def rank(comm, r):
+        try:
+            MultiOrbitalLambdaCorrection.find_lambda_matrix(
+                half[_rows(nq, 3, r)], s_r, beta, nq, maxiter=1, half_range=True, comm=comm
+            )
+        except RuntimeError as error:
+            return str(error)
+
+    _, messages = run_parallel(3, rank)
+
+    assert len(set(messages)) == 1 and "did not converge" in messages[0]
+
+
+def test_density_diagonal_sum_is_the_full_bz_sum_also_on_ranks():
+    """The density-diagonal sum is the full-BZ, full-frequency sum of the compound diagonal (the complex64 map to the
+    full BZ as reference); spread over ranks rank 0 gets the same sum and the others nothing."""
+    grid = _synthetic_auto_grid()
+    config.lattice.k_grid, config.sys.beta = grid, 5.0
+    chi = _chi_on_grid(grid, 2, 2, seed=9)
+    full = chi.copy().map_to_full_bz(grid).to_compound_indices().mat.sum(axis=(0, 1)) / (5.0 * grid.nk_tot)
+    expected = np.array([full[a * 2 + a, a * 2 + a].real for a in range(2)])
+
+    def rank(comm, r):
+        part = chi.copy()
+        part.mat = chi.mat[_rows(chi.mat.shape[0], 3, r)]
+        return MultiOrbitalLambdaCorrection._density_diagonal_sum(part, comm)
+
+    _, sums = run_parallel(3, rank)
+
+    single = MultiOrbitalLambdaCorrection._density_diagonal_sum(chi)
+    assert np.allclose(single, expected, rtol=0.0, atol=1e-6)
+    assert np.allclose(sums[0], single, rtol=0.0, atol=1e-13) and sums[1] is None and sums[2] is None
+
+
+def test_multiorbital_perform_on_ranks_matches_the_single_process_correction(monkeypatch, tmp_path):
+    """Spread over two ranks, every rank corrects its own momenta with the mass of the single-process correction,
+    rank 0 alone reads the target and writes the lambda file."""
+    beta = config.sys.beta = 8.0
+    config.sys.n_bands = 2
+    config.lambda_correction.type = "spch"
+    config.output.output_path = str(tmp_path)
+    chi = _multiorbital_chi_fourpoint(2, (4, 4, 1), 3, seed=7).set_channel(SpinChannel.MAGN)
+    q_grid = config.lattice.k_grid
+    a = np.random.default_rng(9).standard_normal((4, 4))
+    lambda_star = _exchange_even(0.2 * 0.5 * (a + a.T))
+    full = chi.copy().map_to_full_bz(q_grid).to_compound_indices().mat.astype(np.complex128)
+    s_r = np.linalg.inv(np.linalg.inv(full) + lambda_star).sum(axis=(0, 1)) / (beta * q_grid.nk_tot)
+    loads = []
+    monkeypatch.setattr(
+        LocalFourPoint,
+        "load",
+        lambda path, channel, **kw: loads.append(channel) or _local_chi_with_sum(s_r, channel, beta),
+    )
+    reference, reference_mass = MultiOrbitalLambdaCorrection.perform(chi.copy(), quiet=True)
+    loads.clear()
+
+    def rank(comm, r):
+        part = chi.copy()
+        part.mat = chi.mat[_rows(chi.mat.shape[0], 2, r)]
+        return MultiOrbitalLambdaCorrection.perform(part, comm=comm)
+
+    _, out = run_parallel(2, rank)
+
+    corrected = np.concatenate([c.mat for c, _ in out])
+    assert np.allclose(corrected, reference.mat, rtol=0.0, atol=1e-12)
+    assert all(np.allclose(mass.mat, reference_mass.mat, rtol=0.0, atol=1e-12) for _, mass in out)
+    assert loads == [SpinChannel.MAGN]
+    assert (tmp_path / "lambda_trial.txt").read_text().count("lambda_magn_fro") == 1

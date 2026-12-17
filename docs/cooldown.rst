@@ -950,61 +950,71 @@ momentum- and frequency-summed corrected susceptibility reproduces the local sum
 
 Near its pole the ladder overestimates the susceptibility. The sum rule caps the total weight it may accumulate, so
 the calibrated mass comes out just large enough to pull the static susceptibility back from the pole. Which correction
-runs depends on the band count. For a single band, :math:`\lambda_{\mathrm{r}}` is one number per channel. Inside the
-cycle the search is confined to one branch of the sum rule and the bracket starts from the previous iteration's
-:math:`\lambda`, because a warm-started state can carry a negative susceptibility at a finite frequency whose pole
-lies above the static bound, and an unbounded search then jumps between poles instead of converging. Every entry of
-the susceptibility contributes a pole to the sum rule at :math:`-1/\chi^{\mathrm{q}}_{\mathrm{r}}`, and the sum
-rule falls off from one pole to the next. The lower end of the branch is the larger of two bounds. The static bound
-lies above every pole of the :math:`\omega = 0` slice, because only there is the corrected static susceptibility
-positive at every momentum, which is what the correction exists to secure. The finite-frequency bound, the largest
-:math:`-\mathrm{Re}(1/\chi^{\mathrm{q}}_{\mathrm{r}})` over the entries at :math:`\omega \neq 0` with a positive real
-part, keeps the real part of each of those entries positive after the correction. It lies above the static bound only
-when such an entry has :math:`|\chi^{(\mathbf{q},\omega_n)}_{\mathrm{r}}|^2 / \mathrm{Re}\,
-\chi^{(\mathbf{q},\omega_n)}_{\mathrm{r}} > \max_{\mathbf{q}'} \chi^{(\mathbf{q}',\omega=0)}_{\mathrm{r}}`: for a real
-susceptibility when the entry rises above the static maximum, as at the first-frequency density pole described above,
-and for a complex one also through a large imaginary part; both bounds then lie below zero, so the branch
-contains :math:`\lambda = 0`, and the root found there keeps every positive entry positive instead of the one below
-its pole that would turn it negative. The branch is closed at the next pole above its lower end, which only the
-negative entries place there, at any bosonic frequency. Both ends coincide with the values the one-shot search walks
-whenever the static bound is the lower end and no negative entry sits above it. Anchoring the branch at the largest
-pole of all entries alike instead does not work: the high-frequency tail of a computed susceptibility is near zero
-and slightly negative, an artifact of the truncated vertex box, and every one of those entries places a pole
-thousands above the physical root, so the search reports no root at all. The applied value is logged with the suffix
-``(bounded, warm start from <lambda>)``, ``none`` on the first iteration. When the sum rule has no sign change on the
-branch, the log warns ``Lambda correction found no sum-rule root on the branch (<lower>, <upper>); keeping <which>.``
-(preceded by ``Lambda correction could not bracket the sum-rule root inside the branch.`` when an open branch gave
-no sign change within reach), and the iteration keeps, in this order, the previous iteration's :math:`\lambda` when
-it lies inside the branch (``<which>`` reads ``the previous iteration's lambda <value>``), zero when zero does
-(``zero (no correction)``), the branch midpoint on a closed branch (``the branch midpoint``), or the lower end plus 0.1
-on an open one (``the lower end plus delta``); such a fallback is never stored as the next warm start. The one-shot
-correction of
-``perform_lambda_correction`` keeps its Newton iteration started just above the static bound. The ``type`` field of
-the lambda correction section selects whether both channels are corrected (``spch``) or only the magnetic one
+runs depends on the band count. For a single band, :math:`\lambda_{\mathrm{r}}` is one number per channel. Every entry
+of the susceptibility bends the sum rule around :math:`-\mathrm{Re}(1/\chi^{\mathrm{q}}_{\mathrm{r}})`, a true pole
+only for a real entry. The static bound lies above every pole of the :math:`\omega = 0` slice, because only there is
+the corrected static susceptibility positive at every momentum, which is what the correction exists to secure. Inside
+the cycle the search therefore scans the sum rule upward from just above the static bound, at offsets that grow
+geometrically to 1 and then in steps of 0.005, and solves at its first sign change with Brent's method. That is the
+root the one-shot Newton iteration walks towards, without its restarts that stall on the static pole once a
+finite-frequency entry turns negative or rises above the static maximum, as at the first-frequency density pole
+described above. A complex entry only bends the sum rule without a pole, so the scan passes the place where
+:math:`-1/\mathrm{Re}\,\chi^{\mathrm{q}}_{\mathrm{r}}` would put one, and the root beyond it is found instead of no
+root at all. Entries at :math:`\omega \neq 0` may turn negative under the correction: the per-iteration correction is
+a convergence aid the loop releases before the final result, so it does not keep them positive. When the scan finds
+no sign change within an offset of 40, the log warns ``Lambda correction found no sum-rule root above the static
+bound <bound>; keeping <which>.`` and the iteration keeps, in this order, the channel's last sum-rule root when it
+lies above the static bound (``<which>`` reads ``the previous iteration's lambda <value>``), zero when zero does
+(``zero (no correction)``), or the bound plus 0.1 (``the lower end plus delta``); such a fallback is never stored as a
+later fallback. The one-shot correction of ``perform_lambda_correction`` keeps its Newton iteration. The ``type``
+field of the lambda correction section selects whether both channels are corrected (``spch``) or only the magnetic one
 (``sp``, with the density sum rule folded into the magnetic target). For several bands the mass is a
 real-symmetric :math:`n_{\mathrm{o}}^2 \times n_{\mathrm{o}}^2`
 matrix :math:`\Lambda_{\mathrm{r}}` per channel that matches the sum rule component by component on the orbital
 pairs of each atom. Between atoms the mass is zero: the single-site impurity holds no inter-atom correlation, so those
-components follow from the lattice instead of being pinned to the impurity's zero. It comes from a
-damped Newton iteration whose line search keeps the static susceptibility gap positive; the ``type`` field applies
-to it as well, and the momentum sum runs over the full Brillouin zone because symmetry-related momenta carry orbitally
-rotated susceptibility matrices. The single-band scheme is the derived Moriya correction. The matrix scheme is a
-heuristic that mimics it, and inside the cycle both do the same job of stabilizing the iteration.
+components follow from the lattice instead of being pinned to the impurity's zero. The ``type`` field applies to it
+as well, and the momentum sum runs over the full Brillouin zone because symmetry-related momenta carry orbitally
+rotated susceptibility matrices. No step of the solve moves a static pole of the corrected susceptibility: at every
+momentum the number of negative eigenvalues of the static on-site inverse susceptibility plus the mass stays that of
+the start. The magnetic mass starts above the feasibility bound, where the corrected static susceptibility is positive
+definite, the sum rule is monotone in the mass and a damped Newton iteration finds its one root. The density mass
+starts at zero and keeps the static inertia of the uncorrected density susceptibility, also where the ladder has
+already crossed a static pole: making that susceptibility positive would take a mass beyond the feasibility bound that
+suppresses it too far for the sum rule. Outside the positive domain the sum rule can fold, and a Newton iteration from
+zero then stalls at the fold, so the density root is continued from zero mass along the target homotopy
+:math:`G(\Lambda) = (1 - t)\,G(0)`, :math:`t` from 0 to 1, by pseudo-arclength continuation, which follows the
+solution curve around folds: first in the orientation along which :math:`t` grows, then in the opposite one, until it
+crosses :math:`t = 1`. The self-energy kernel and the Eliashberg vertex take the mass as a frequency-constant shift of
+the irreducible vertex, :math:`\Gamma_{\mathrm{r}} \to \Gamma_{\mathrm{r}} + \Lambda_{\mathrm{r}}`: the ladder of
+the shifted vertex has exactly the corrected susceptibility, and its kernel and vertex are formed without inverting
+the auxiliary ladder, so they stay regular where the auxiliary ladder is singular. The single-band scheme is the
+derived Moriya correction. The matrix scheme is a heuristic that mimics it, and inside the cycle both do the same job
+of stabilizing the iteration.
 
-The matrix scheme applies a mass only at a root of its sum rule. Before the Newton iteration starts, the log reports
-the feasibility bound and how many eigenvalues of the static on-site susceptibility are negative, as the smallest and
-the largest count over the momenta:
+The matrix scheme applies a mass only at a root of its sum rule. Before the solve starts, the log reports the
+feasibility bound and how many eigenvalues of the static on-site susceptibility are negative, as the smallest and the
+largest count over the momenta:
 
 .. code-block:: text
 
    Multi-orbital lambda correction: feasibility bound <bound>; the static on-site susceptibility has <min> to <max> negative eigenvalues across the momenta.
 
-If the iteration ends without a root, the run stops with ``Multi-orbital lambda correction did not converge`` and no
-mass is applied. This is what happens when an eigenvalue of the static on-site susceptibility passes through zero
-between momenta: the inverse susceptibility is unbounded there, so the feasibility bound is set by the momentum that
-happens to lie closest to the crossing and grows with the momentum grid, and the mass it demands suppresses the
-susceptibility too far for the sum rule to be met. When this happens in the density channel, ``sp`` corrects the
-magnetic channel alone and leaves the density susceptibility as the ladder gives it.
+At a root it reports the number of sum-rule evaluations and the start, ``positive start``, ``continuation``, or inside
+the cycle ``Newton from the previous mass`` (the unique root of a positive definite kept inertia, see
+:doc:`configuration`):
+
+.. code-block:: text
+
+   Multi-orbital lambda correction converged after <n> sum-rule evaluations (<start>); on-site sum-rule residual outside the allowed masses (excluded tail entries, symmetry breaking of chi or the target) <residual>.
+
+If the solve ends without a root, the run stops with ``Multi-orbital lambda correction did not converge`` and no mass
+is applied. For the magnetic mass this is what happens when an eigenvalue of the static on-site susceptibility passes
+through zero between momenta: the inverse susceptibility is unbounded there, so the feasibility bound is set by the
+momentum that happens to lie closest to the crossing and grows with the momentum grid, and the mass it demands
+suppresses the susceptibility too far for the sum rule to be met. For the density mass the message adds how far the
+continuation got, ``The continuation from zero mass reached t = <t> of the target homotopy.``, when no root keeps the
+static inertia of the uncorrected susceptibility; ``sp`` then corrects the magnetic channel alone and leaves the density
+susceptibility as the ladder gives it.
 
 The schedule has two phases. The correction is applied in every iteration until the cycle converges at the relaxed
 threshold. At that point the log announces

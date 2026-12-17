@@ -387,6 +387,10 @@ class Comm:
     def allgather(self, obj):
         return list(self._collective(obj))
 
+    def gather(self, obj, root=0):
+        store = list(self._collective(obj))
+        return store if self.rank == root else None
+
     def Allgatherv(self, sendspec, recvspec):
         # Element-count semantics on flattened buffers: each rank contributes sendspec[1] elements, placed into the
         # flat recvbuf at the per-rank (counts, displs) given in recvspec[1]. Mirrors mpi4py's Allgatherv contract.

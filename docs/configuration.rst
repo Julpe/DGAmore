@@ -206,12 +206,9 @@ the *uncorrected* self-consistent solution to the full ``epsilon``, so the corre
 the final result. It is independent of the one-shot ``perform_lambda_correction`` of the
 :ref:`lambda correction section <lambda-correction>`, which takes precedence when both are enabled.
 
-The per-iteration single-band search differs from the one-shot one in two points: it brackets the root inside one
-branch of the sum rule, and it warm-starts from the previous iteration's :math:`\lambda`. The branch starts at the
-static divergence bound, or above it where the correction would turn the real part of a finite-frequency entry of the
-susceptibility negative (for a real susceptibility, where such an entry exceeds the static maximum), so that the
-corrected susceptibility stays positive at :math:`\omega = 0` and keeps a positive real part wherever it had one at a
-finite frequency, and it is closed at the next pole above that start. The one-shot correction is
+The per-iteration single-band search differs from the one-shot one: it scans the sum rule upward from the static
+divergence bound, so that the corrected susceptibility stays positive at :math:`\omega = 0`, and solves at its first
+sign change, the root the one-shot Newton iteration walks towards from that bound. The one-shot correction is
 unchanged by this. The reason is described on the :doc:`cooldown` page.
 
 The multi-band scheme mimics the scalar correction without being derived from it: instead of one scalar per channel
@@ -219,13 +216,26 @@ it calibrates a full :math:`n_{\mathrm{o}}^2 \times n_{\mathrm{o}}^2` real-symme
 :math:`\Lambda_{\mathrm{r}}` per channel (both density and magnetic), added to the compound inverse susceptibility
 so that the momentum- and frequency-summed corrected susceptibility matches the local (impurity) sum rule component
 by component. The number
-of conditions matches the number of parameters exactly, so the calibration is a well-posed matrix root problem
-solved by a damped Newton iteration (in the physically relevant regime the map is strictly monotone, hence the root
-is unique); it runs in double precision and is line-searched to keep the static susceptibility gap positive. The
-momentum sum is taken over the *full* Brillouin zone rather than by weighting the irreducible-zone value with its
-multiplicity, because symmetry-related momenta carry orbitally-rotated susceptibility matrices that only combine
-correctly once the star is summed explicitly. For a single band the matrix collapses to a scalar and the scheme
-reduces to the ordinary lambda correction.
+of conditions matches the number of parameters exactly, so the calibration is a well-posed matrix root problem; it
+runs in double precision. The magnetic mass is solved by a damped Newton iteration that keeps the static
+susceptibility positive definite, where the map is strictly monotone and the root unique. The density mass keeps the
+static inertia of the uncorrected density susceptibility instead (the number of its negative static eigenvalues at
+every momentum), starts from zero mass and is continued to the root by pseudo-arclength continuation, since there the
+map can fold. The momentum sum is taken over the *full* Brillouin zone rather than by weighting the irreducible-zone
+value with its multiplicity, because symmetry-related momenta carry orbitally-rotated susceptibility matrices that only
+combine correctly once the star is summed explicitly. The solve sums the star group by group on the irreducible
+wedge: the momenta that share one orbital rotation share one inversion, and every block is cut to the on-site pairs of
+all atoms together, the only ones the mass fills. Only the non-negative bosonic frequencies are summed, since the
+susceptibility at :math:`-\omega` is the Hermitian conjugate of the one at :math:`\omega`. Every MPI rank sums its own
+momenta of each evaluation, and rank 0 runs the iteration on the reduced sums. Inside the self-consistency cycle a mass
+whose kept static inertia is positive definite (always the magnetic one) starts from the previous iteration's root,
+which is the same root because it is unique; any other is continued from zero mass in every iteration. The self-energy
+kernel and the Eliashberg vertex take the mass as a frequency-constant shift of the irreducible vertex,
+:math:`\Gamma_{\mathrm{r}} \to \Gamma_{\mathrm{r}} + \Lambda_{\mathrm{r}}`, whose ladder has exactly the corrected
+susceptibility. For a single band the matrix sum rule collapses to the scalar one, so the mass and the corrected
+susceptibility equal those of the ordinary lambda correction. The single-band code keeps the ordinary form, though:
+its kernel reads the corrected susceptibility but keeps the three-leg vertex of the uncorrected ladder, so its
+self-energy is not the one of the shifted vertex.
 
 The option ``use_chi_phys_restriction`` regularizes the physical
 susceptibilities with the two bounds a bosonic susceptibility obeys, per momentum: at the static frequency the
@@ -396,10 +406,11 @@ recall that for multi-band data this is the heuristic stabilization scheme of th
 :ref:`stabilization section <stabilization>`, not a derived lambda correction.
 The ``type`` field selects the correction scheme for any number of bands: ``spch`` corrects both the density and the
 magnetic susceptibility, each against its own local sum rule, whereas ``sp`` corrects only the magnetic one, against
-the sum rule of both channels together, and leaves the density susceptibility as the ladder gives it. The multi-band
-correction returns a mass only at a root of its sum rule: if its Newton iteration ends without one, the run stops with
-``Multi-orbital lambda correction did not converge`` instead of applying the unconverged mass (see
-:ref:`the cooldown chapter <cooldown>`).
+the sum rule of both channels together, and leaves the density susceptibility as the ladder gives it. For several
+bands the ``spch`` density mass keeps the static inertia of the uncorrected density susceptibility rather than making
+it positive (see the :ref:`stabilization section <stabilization>`). The multi-band correction returns a mass only at a
+root of its sum rule: if its solve ends without one, the run stops with ``Multi-orbital lambda correction did not
+converge`` instead of applying the unconverged mass (see :ref:`the cooldown chapter <cooldown>`).
 
 .. _misc:
 

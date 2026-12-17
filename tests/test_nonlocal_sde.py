@@ -739,10 +739,13 @@ def _middle_inputs(o: int, q: int, nw: int, seed: int):
     return x_g, sums, LocalInteraction(rng.standard_normal((o,) * 4)), v_nonloc
 
 
-def _auxiliary_middle(x_g, u_loc, v_nonloc, chi_hat):
-    """The auxiliary form (1 - U X_G)^-1 (U~ - U~ chi^ U~)(1 - X_G U)^-1 - (1 - U X_G)^-1 U of the vertex middle."""
+def _auxiliary_middle(x_g, u_loc, v_nonloc, chi_hat, mass=None):
+    """The auxiliary form (1 - U X_G)^-1 (U~ - U~ chi^ U~)(1 - X_G U)^-1 - (1 - U X_G)^-1 U of the vertex middle, with
+    U~ = U + V(q), plus the static mass when given."""
     u_r = u_loc.as_channel(x_g.channel)
     u_tot = u_r + v_nonloc.as_channel(x_g.channel)
+    if mass is not None:
+        u_tot = u_tot + mass
     one = LocalInteraction(np.einsum("ad,bc->abcd", np.eye(x_g.n_bands), np.eye(x_g.n_bands)))
     left = ((u_r @ x_g).scale(-1.0) + one).invert()
     right = ((x_g @ u_r).scale(-1.0) + one).invert()
@@ -842,6 +845,59 @@ def test_pole_free_kernel_is_the_auxiliary_kernel(monkeypatch, o, lam):
     out = sde_kernels.calculate_pole_free_kernel_r_q(vrg_g, middle, v_nonloc, u_loc)
 
     assert np.allclose(out.mat, ref.mat, rtol=0.0, atol=1e-12 * np.abs(ref.mat).max())
+
+
+def _mass_inputs(o: int, seed: int):
+    """The middle-test inputs of _middle_inputs, the chi of the ladder of Gamma alone and a static mass in its channel."""
+    x_g, (full, core), u_loc, v_nonloc = _middle_inputs(o, 3, 4, seed)
+    chi = sde_kernels.create_shell_corrected_chi_from_gamma_ladder(x_g, full, core, u_loc, v_nonloc)
+    mass = LocalInteraction(0.3 * np.random.default_rng(seed + 1).standard_normal((o,) * 4), SpinChannel.DENS)
+    return x_g, full, core, u_loc, v_nonloc, chi, mass
+
+
+@pytest.mark.parametrize("o", [1, 2])
+def test_gamma_ladder_chi_with_a_mass_is_the_mass_corrected_chi(monkeypatch, o):
+    """The ladder of Gamma + Lambda (the mass a frequency-constant shift of the irreducible vertex) has the
+    susceptibility (chi^-1 + Lambda)^-1; a zero mass leaves the result bit-identical."""
+    monkeypatch.setattr("dgamore.n_point_base.DTYPE", np.complex128)
+    x_g, full, core, u_loc, v_nonloc, chi, mass = _mass_inputs(o, 47)
+
+    shifted = sde_kernels.create_shell_corrected_chi_from_gamma_ladder(x_g, full, core, u_loc, v_nonloc, mass)
+    zero = mass.scale(0.0, copy=True)
+    unshifted = sde_kernels.create_shell_corrected_chi_from_gamma_ladder(x_g, full, core, u_loc, v_nonloc, zero)
+
+    ref = (chi.invert() + mass).invert()
+    assert np.allclose(shifted.mat, ref.mat, rtol=0.0, atol=1e-12 * np.abs(ref.mat).max())
+    assert np.array_equal(unshifted.mat, chi.mat)
+
+
+@pytest.mark.parametrize("o", [1, 2])
+def test_middles_with_a_mass_are_the_auxiliary_middles_of_the_shifted_vertex(monkeypatch, o):
+    """With the mass in the irreducible vertex and the mass-corrected chi^ read as chi, the kernel bracket is
+    gamma* - gamma* (U~ + Lambda) chi^ (the kernel still attaching the bare U~) and the vertex middle the auxiliary one
+    with U~ + Lambda; a zero mass leaves both bit-identical."""
+    monkeypatch.setattr("dgamore.n_point_base.DTYPE", np.complex128)
+    x_g, full, core, u_loc, v_nonloc, chi, mass = _mass_inputs(o, 48)
+    chi_hat = (chi.invert() + mass).invert()
+    u_r = u_loc.as_channel(SpinChannel.DENS)
+    u_tot = u_r + v_nonloc.as_channel(SpinChannel.DENS)
+    one = LocalInteraction(np.einsum("ad,bc->abcd", np.eye(o), np.eye(o)))
+    vrg_mat = np.random.default_rng(49).standard_normal((3,) + (o,) * 4 + (4, 6)) + 0j
+    vrg_g = FourPoint(vrg_mat, SpinChannel.DENS, (3, 1, 1), 1, 1, False, True, True)
+    vrg_star = vrg_g @ ((u_r @ x_g).scale(-1.0) + one).invert()
+    parts = (x_g, full, core, u_loc, v_nonloc, chi_hat, chi_hat)
+
+    kernel_middle = sde_kernels.create_kernel_middle(*parts, mass=mass)
+    vertex_middle = sde_kernels.create_ladder_vertex_middle(*parts, mass=mass)
+
+    kernel = sde_kernels.calculate_pole_free_kernel_r_q(vrg_g, kernel_middle, v_nonloc, u_loc)
+    ref = sde_kernels._kernel_from_bracket(vrg_star - vrg_star @ (u_tot + mass) @ chi_hat, u_tot)
+    assert np.allclose(kernel.mat, ref.mat, rtol=0.0, atol=1e-12 * np.abs(ref.mat).max())
+    ref = _auxiliary_middle(x_g, u_loc, v_nonloc, chi_hat, mass)
+    assert np.allclose(vertex_middle.mat, ref.mat, rtol=0.0, atol=1e-12 * np.abs(ref.mat).max())
+    zero, plain = mass.scale(0.0, copy=True), (x_g, full, core, u_loc, v_nonloc, chi, chi)
+    for build in (sde_kernels.create_kernel_middle, sde_kernels.create_ladder_vertex_middle):
+        assert np.array_equal(build(*plain, mass=zero).mat, build(*plain).mat)
 
 
 @pytest.mark.parametrize("build", ["create_kernel_middle", "create_ladder_vertex_middle"])
@@ -1480,26 +1536,26 @@ def test_relative_sigma_residual_local_old_normalization_is_k_count_independent(
 
 
 def test_select_and_apply_lambda_correction_dispatch(monkeypatch):
-    """The rank-0 lambda selector dispatches by band count for both flags and returns chi unchanged when off."""
-    sentinel, chi = object(), object()
+    """The lambda selector dispatches by band count for both flags and returns chi unchanged when off."""
+    sentinel, mass, chi = object(), object(), object()
     config.lambda_correction.perform_lambda_correction = False
     config.stabilization.use_lambda_correction = False
-    assert nonlocal_sde._select_and_apply_lambda_correction(chi) is chi
+    assert nonlocal_sde._select_and_apply_lambda_correction(chi) == (chi, None)
 
     with monkeypatch.context() as mp:
         single = MagicMock(return_value=sentinel)
         mp.setattr(nonlocal_sde.LambdaCorrection, "perform", single)
         config.stabilization.use_lambda_correction = True
         config.sys.n_bands = 1
-        assert nonlocal_sde._select_and_apply_lambda_correction(chi) is sentinel
+        assert nonlocal_sde._select_and_apply_lambda_correction(chi) == (sentinel, None)
         single.assert_called_once_with(chi, lambda_previous=None)
 
     with monkeypatch.context() as mp:
-        multi = MagicMock(return_value=sentinel)
+        multi = MagicMock(return_value=(sentinel, mass))
         mp.setattr(nonlocal_sde.MultiOrbitalLambdaCorrection, "perform", multi)
         config.sys.n_bands = 2
-        assert nonlocal_sde._select_and_apply_lambda_correction(chi) is sentinel
-        multi.assert_called_once_with(chi)
+        assert nonlocal_sde._select_and_apply_lambda_correction(chi) == (sentinel, mass)
+        multi.assert_called_once_with(chi, lambda_previous=None, comm=None)
 
     config.stabilization.use_lambda_correction = False
     config.lambda_correction.perform_lambda_correction = True
@@ -1507,14 +1563,46 @@ def test_select_and_apply_lambda_correction_dispatch(monkeypatch):
         single = MagicMock(return_value=sentinel)
         mp.setattr(nonlocal_sde.LambdaCorrection, "perform", single)
         config.sys.n_bands = 1
-        assert nonlocal_sde._select_and_apply_lambda_correction(chi) is sentinel
+        assert nonlocal_sde._select_and_apply_lambda_correction(chi) == (sentinel, None)
         single.assert_called_once_with(chi, lambda_previous=None)
     with monkeypatch.context() as mp:
-        multi = MagicMock(return_value=sentinel)
+        multi = MagicMock(return_value=(sentinel, mass))
         mp.setattr(nonlocal_sde.MultiOrbitalLambdaCorrection, "perform", multi)
         config.sys.n_bands = 2
-        assert nonlocal_sde._select_and_apply_lambda_correction(chi) is sentinel
-        multi.assert_called_once_with(chi)
+        assert nonlocal_sde._select_and_apply_lambda_correction(chi) == (sentinel, mass)
+        multi.assert_called_once_with(chi, lambda_previous=None, comm=None)
+
+
+@pytest.mark.parametrize("n_bands, rank", [(1, 0), (2, 0), (2, 1)])
+def test_write_physical_susceptibility_corrects_the_ranks_momenta_before_the_gather_with_several_bands(
+    monkeypatch, n_bands, rank
+):
+    """With several bands every rank corrects its own momenta with the communicator (the collective matrix solve)
+    before the gather; with one band rank 0 corrects the gathered susceptibility (the scalar correction)."""
+    monkeypatch.setattr(config, "logger", MagicMock(), raising=False)
+    monkeypatch.setattr(config.sys, "n_bands", n_bands)
+    monkeypatch.setattr(FourPoint, "save", lambda self, name, output_dir: steps.append("save"))
+    steps, mass = [], object()
+
+    def correct(chi, lambda_previous=None, comm=None):
+        steps.append(("correct", chi.mat.shape[0], comm))
+        return chi, mass
+
+    monkeypatch.setattr(nonlocal_sde, "_select_and_apply_lambda_correction", correct)
+    dist = MagicMock()
+    dist.comm.size, dist.comm.rank = 2, rank
+    gathered = np.zeros((5, 1, 1, 1, 1, 3), dtype=np.complex64)
+    dist.gather.side_effect = lambda m: steps.append("gather") or (gathered if rank == 0 else None)
+    chi = FourPoint(np.zeros((2, 1, 1, 1, 1, 3), np.complex64), SpinChannel.DENS, (5, 1, 1), 1, 0, True, True, True)
+
+    out, got = nonlocal_sde._write_physical_susceptibility(chi, dist)
+
+    if n_bands > 1:
+        assert steps == [("correct", 2, dist.comm), "gather"] + (["save"] if rank == 0 else [])
+        assert got is mass
+    else:
+        assert steps == ["gather", ("correct", 5, None), "save"]
+        assert got is mass
 
 
 @pytest.mark.parametrize("save", [False, True])
@@ -1531,8 +1619,8 @@ def test_kernel_step_writes_the_eliashberg_intermediates_only_when_asked(monkeyp
     monkeypatch.setattr(sde_kernels, "create_auxiliary_chi_r_q_sum", lambda *a, **k: aux_kwargs.append(k) or vrg)
     monkeypatch.setattr(sde_kernels, "create_vrg_r_q", lambda *a, **k: vrg)
     monkeypatch.setattr(sde_kernels, "create_shell_corrected_chi_from_gamma_ladder", lambda *a: chi)
-    monkeypatch.setattr(sde_kernels, "create_ladder_vertex_middle", lambda *a: middle)
-    monkeypatch.setattr(nonlocal_sde, "_select_and_apply_lambda_correction", lambda c, lambda_previous=None: c)
+    monkeypatch.setattr(sde_kernels, "create_ladder_vertex_middle", lambda *a, mass: middle)
+    monkeypatch.setattr(nonlocal_sde, "_select_and_apply_lambda_correction", lambda c, lambda_previous=None: (c, None))
     monkeypatch.setattr(nonlocal_sde, "min_static_compound_eigenvalue", lambda c: 1.0)
     monkeypatch.setattr(nonlocal_sde.LambdaAnnealer, "_static_gap", staticmethod(lambda c, dist: 1.0))
     monkeypatch.setattr(nonlocal_sde, "max_compound_norm", lambda c, w_offset: 1.0)
@@ -1705,8 +1793,10 @@ def test_bare_vertex_eliashberg_only_proposal_dumps_both_channels_without_a_loca
     monkeypatch.setattr(
         nonlocal_sde,
         "_finish_physical_susceptibility",
-        lambda chi, dist, annealer, save, lam, static_magn=None, last_chi=None: steps.append((chi.channel, save))
-        or chi,
+        lambda chi, dist, annealer, save, lam, static_magn=None, last_chi=None: (
+            steps.append((chi.channel, save)) or chi,
+            None,
+        ),
     )
     args = [MagicMock() for _ in range(8)]  # mu, u_loc, v_nonloc, v_nonloc_full, sigma_dmft, delta_sigma, q list, dist
 
@@ -2063,7 +2153,7 @@ def test_finish_without_a_lambda_correction_hands_the_momenta_to_the_loops_singl
     """Without a lambda correction the holder takes a copy of the rank's momenta and nothing is gathered or written."""
     monkeypatch.setattr(config, "logger", MagicMock(), raising=False)
     monkeypatch.setattr(nonlocal_sde, "_monitor_chi_phys", lambda chi, dist: None)
-    monkeypatch.setattr(nonlocal_sde, "_select_and_apply_lambda_correction", lambda chi, lam: chi)
+    monkeypatch.setattr(nonlocal_sde, "_select_and_apply_lambda_correction", lambda chi, lam: (chi, None))
     monkeypatch.setattr(config.lambda_correction, "perform_lambda_correction", False)
     monkeypatch.setattr(config.stabilization, "use_lambda_correction", lambda_on)
     saved = []
@@ -2074,9 +2164,10 @@ def test_finish_without_a_lambda_correction_hands_the_momenta_to_the_loops_singl
     dist.gather.side_effect = dist.scatter.side_effect = lambda m: m
     held = {}
 
-    chi = nonlocal_sde._finish_physical_susceptibility(
+    chi, mass = nonlocal_sde._finish_physical_susceptibility(
         FourPoint(mat.copy(), SpinChannel.DENS, (2, 1, 1), 1, 0, True, True, True), dist, last_chi=held
     )
+    assert mass is None
 
     assert np.array_equal(chi.mat, mat)
     if lambda_on:
@@ -5771,7 +5862,7 @@ def test_sigma_kernel_pipeline_restricts_chi_phys_and_reports_the_count_of_every
     monkeypatch.setattr(
         sde_kernels,
         "create_kernel_middle",
-        lambda *a: kernels.setdefault(threading.current_thread().name, a[-1])
+        lambda *a, mass: kernels.setdefault(threading.current_thread().name, a[-1])
         and shells.setdefault(threading.current_thread().name, a[-2]),
     )
     monkeypatch.setattr(sde_kernels, "calculate_pole_free_kernel_r_q", lambda *a: MagicMock())

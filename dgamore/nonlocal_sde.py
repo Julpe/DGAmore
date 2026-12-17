@@ -485,26 +485,33 @@ def calculate_and_save_chi_q_r_rpa(
         config.logger.info(f"Calculated RPA susceptibility ({channel.value}).")
 
 
-def _select_and_apply_lambda_correction(chi_phys_q_r: FourPoint, lambda_previous: dict | None = None) -> FourPoint:
+def _select_and_apply_lambda_correction(
+    chi_phys_q_r: FourPoint, lambda_previous: dict | None = None, comm=None
+) -> tuple[FourPoint, LocalInteraction | None]:
     r"""
-    Applies the configured lambda correction to the (rank-0 gathered) physical susceptibility and returns it. The
+    Applies the configured lambda correction to the physical susceptibility and returns it. The
     correction runs when either the one-shot ``config.lambda_correction.perform_lambda_correction`` or the
     per-iteration ``config.stabilization.use_lambda_correction`` is enabled and is dispatched by the band count:
     single-band input uses the scalar Moriya correction, multi-band input the multi-orbital matrix correction (the
     dispatch is logged once at setup). If neither flag is enabled the susceptibility is returned unchanged.
 
-    :param chi_phys_q_r: The rank-0 gathered physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` in the irreducible
-        BZ.
-    :param lambda_previous: The per-iteration :math:`\lambda` of each corrected channel, kept by the
-        self-consistency loop across its iterations; ``None`` for the one-shot correction (see
-        :meth:`~dgamore.lambda_ops.LambdaCorrection.perform`).
-    :return: The (possibly corrected) physical susceptibility.
+    :param chi_phys_q_r: The physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` in the irreducible BZ: gathered on
+        rank 0 for the scalar correction, the rank's momenta with ``comm`` for the matrix one.
+    :param lambda_previous: The per-iteration :math:`\lambda` of each corrected channel (the warm-start state of
+        the matrix correction), kept by the self-consistency loop across its iterations; ``None`` for the one-shot
+        correction (see :meth:`~dgamore.lambda_ops.LambdaCorrection.perform` and
+        :meth:`~dgamore.lambda_ops.MultiOrbitalLambdaCorrection.perform`).
+    :param comm: The communicator over whose ranks the momenta of the matrix correction are spread (collective), or
+        ``None`` on one process.
+    :return: A tuple of (i) the (possibly corrected) physical susceptibility and (ii) the static mass of the matrix
+        correction, which the vertex takes over (see :meth:`~dgamore.lambda_ops.MultiOrbitalLambdaCorrection.perform`),
+        or ``None`` (no correction, the scalar one, or a channel the matrix correction leaves alone).
     """
     if config.lambda_correction.perform_lambda_correction or config.stabilization.use_lambda_correction:
         if config.sys.n_bands == 1:
-            return LambdaCorrection.perform(chi_phys_q_r, lambda_previous=lambda_previous)
-        return MultiOrbitalLambdaCorrection.perform(chi_phys_q_r)
-    return chi_phys_q_r
+            return LambdaCorrection.perform(chi_phys_q_r, lambda_previous=lambda_previous), None
+        return MultiOrbitalLambdaCorrection.perform(chi_phys_q_r, lambda_previous=lambda_previous, comm=comm)
+    return chi_phys_q_r, None
 
 
 def _write_physical_susceptibility(
@@ -512,11 +519,12 @@ def _write_physical_susceptibility(
     mpi_dist_irrq: MpiDistributor,
     lambda_previous: dict | None = None,
     static_magn: list | None = None,
-) -> FourPoint:
+) -> tuple[FourPoint, LocalInteraction | None]:
     r"""
-    Gathers the physical susceptibility on rank 0, which applies the configured lambda correction, writes it to file
-    and keeps the static slice of the magnetic channel in ``static_magn``. Collective over the communicator of
-    ``mpi_dist_irrq``.
+    Applies the configured lambda correction, gathers the physical susceptibility on rank 0, which writes it to file
+    and keeps the static slice of the magnetic channel in ``static_magn``. The matrix correction (several bands) runs
+    on every rank's momenta before the gather, with the iteration on rank 0; the scalar one on rank 0 after it.
+    Collective over the communicator of ``mpi_dist_irrq``.
 
     :param chi_phys_q_r: The physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` (rank-local momenta); its array is
         replaced by the gathered one on rank 0 and by ``None`` elsewhere.
@@ -526,11 +534,18 @@ def _write_physical_susceptibility(
     :param static_magn: Holder of the static magnetic susceptibility for the loop's Ornstein-Zernike fit (see
         :func:`perform_ornstein_zernike_fit`): on rank 0 the magnetic channel replaces its content with the
         irreducible-BZ :math:`\omega = 0` slice; ``None`` keeps nothing.
-    :return: The corrected, gathered susceptibility on rank 0; ``chi_phys_q_r`` without its array elsewhere.
+    :return: A tuple of (i) the corrected, gathered susceptibility on rank 0, ``chi_phys_q_r`` without its array
+        elsewhere, and (ii) the static mass of :func:`_select_and_apply_lambda_correction` (on every rank, ``None``
+        without the matrix correction).
     """
+    mass = None
+    collective = config.sys.n_bands > 1
+    if collective:
+        chi_phys_q_r, mass = _select_and_apply_lambda_correction(chi_phys_q_r, lambda_previous, comm=mpi_dist_irrq.comm)
     chi_phys_q_r.mat = mpi_dist_irrq.gather(chi_phys_q_r.mat)
     if mpi_dist_irrq.comm.rank == 0:
-        chi_phys_q_r = _select_and_apply_lambda_correction(chi_phys_q_r, lambda_previous)
+        if not collective:
+            chi_phys_q_r, mass = _select_and_apply_lambda_correction(chi_phys_q_r, lambda_previous)
         chi_phys_q_r.save(
             name=output_files.channel_name(output_files.CHI_PHYS_Q, chi_phys_q_r.channel),
             output_dir=config.output.output_path,
@@ -540,7 +555,7 @@ def _write_physical_susceptibility(
         if chi_phys_q_r.channel == SpinChannel.MAGN and static_magn is not None:
             static_magn[:] = [chi_phys_q_r.copy().to_half_niw_range().take_wn_slice(0, 1)]
     config.logger.info(f"Saved physical susceptibility ({chi_phys_q_r.channel.value}) to file.")
-    return chi_phys_q_r
+    return chi_phys_q_r, mass
 
 
 def _finish_physical_susceptibility(
@@ -551,10 +566,10 @@ def _finish_physical_susceptibility(
     lambda_previous: dict | None = None,
     static_magn: list | None = None,
     last_chi: dict | None = None,
-) -> FourPoint:
+) -> tuple[FourPoint, LocalInteraction | None]:
     r"""
     Returns the physical susceptibility the self-energy kernel reads: the annealer's boson mass and the restriction are
-    applied on every rank, the rank-0 gathered susceptibility gets the configured lambda correction, is written to file
+    applied on every rank, the susceptibility gets the configured lambda correction, is gathered and written to file
     (rank 0 keeps the static slice of the magnetic channel in ``static_magn``) and scattered back, the pole monitor
     reads it and, with ``save_eliashberg``, every rank writes its momenta for the Eliashberg step. Without a lambda
     correction a given ``last_chi`` takes every rank's copy of its momenta instead of the gather, the write and the
@@ -572,9 +587,11 @@ def _finish_physical_susceptibility(
         irreducible-BZ :math:`\omega = 0` slice; ``None`` keeps nothing.
     :param last_chi: Holder of the loop's latest physical susceptibility per channel, which the loop writes once
         after its last proposal, or ``None`` to write it in every call.
-    :return: The treated physical susceptibility (rank-local momenta).
+    :return: A tuple of (i) the treated physical susceptibility (rank-local momenta) and (ii) the static mass of the
+        matrix lambda correction on every rank (see :func:`_select_and_apply_lambda_correction`), or ``None``.
     """
     logger = config.logger
+    mass = None
 
     if annealer is not None:
         chi_phys_q_r = annealer.apply(chi_phys_q_r, mpi_dist_irrq)
@@ -597,8 +614,8 @@ def _finish_physical_susceptibility(
     if last_chi is not None and not lambda_on:
         last_chi[chi_phys_q_r.channel] = chi_phys_q_r.copy()
     else:
-        chi_phys_q_r = _write_physical_susceptibility(chi_phys_q_r, mpi_dist_irrq, lambda_previous, static_magn)
-        mpi_utils.idle_barrier(mpi_dist_irrq.comm)  # the other ranks sleep while rank 0 corrects and writes
+        chi_phys_q_r, mass = _write_physical_susceptibility(chi_phys_q_r, mpi_dist_irrq, lambda_previous, static_magn)
+        mpi_utils.idle_barrier(mpi_dist_irrq.comm)  # the other ranks sleep while rank 0 writes
         chi_phys_q_r.mat = mpi_dist_irrq.scatter(chi_phys_q_r.mat)
 
     _monitor_chi_phys(chi_phys_q_r, mpi_dist_irrq)
@@ -607,7 +624,7 @@ def _finish_physical_susceptibility(
         save_rank_file(
             chi_phys_q_r, output_files.rank_name(output_files.CHI_PHYS_Q, mpi_dist_irrq.comm.rank, chi_phys_q_r.channel)
         )
-    return chi_phys_q_r
+    return chi_phys_q_r, mass
 
 
 def calculate_sigma_kernel_r_q(
@@ -714,7 +731,7 @@ def calculate_sigma_kernel_r_q(
     # the finishing step overwrites its input, and the middles read chi before it; the Eliashberg step reads the
     # middles, so the per-rank chi is not written
     chi_shell = chi_phys_q_r.copy()
-    chi_phys_q_r = _finish_physical_susceptibility(
+    chi_phys_q_r, mass = _finish_physical_susceptibility(
         chi_phys_q_r,
         mpi_dist_irrq,
         annealer,
@@ -722,10 +739,14 @@ def calculate_sigma_kernel_r_q(
         static_magn=static_magn,
         last_chi=last_chi,
     )
+    if mass is not None:
+        # the matrix lambda correction's mass moves into the irreducible vertex, whose ladder has the corrected
+        # susceptibility itself, so no middle forms the term carrying (1 - U_r X)^-1
+        chi_shell = chi_phys_q_r
     parts = (gchi0_q_full_sum, gchi0_q_core_sum, u_loc, v_nonloc, chi_shell, chi_phys_q_r)
 
     if kernel is not None:
-        middle_q_r = sde_kernels.create_kernel_middle(x_g, *parts)
+        middle_q_r = sde_kernels.create_kernel_middle(x_g, *parts, mass=mass)
         # one statement per group, so its objects are released inside the deferred collection
         with deferred_collection():
             for start, stop in windows:
@@ -745,7 +766,7 @@ def calculate_sigma_kernel_r_q(
         niv_pp = None if config.eliashberg.save_fq else min(config.box.niw_core // 2, config.box.niv_core // 2)
         save_rank_file(vrg_q_r, output_files.rank_name(output_files.VRG_Q, rank, vrg_q_r.channel), niv_pp)
         middle_name = output_files.rank_name(output_files.VRG_MIDDLE_Q, rank, vrg_q_r.channel)
-        save_rank_file(sde_kernels.create_ladder_vertex_middle(x_g, *parts), middle_name)
+        save_rank_file(sde_kernels.create_ladder_vertex_middle(x_g, *parts, mass=mass), middle_name)
         logger.info(f"Saved the Gamma-ladder three-leg vertex and vertex middle ({channel}) for the Eliashberg step.")
     return kernel
 
@@ -1605,7 +1626,7 @@ def calculate_sigma_proposal(
         for channel, weight in ((SpinChannel.DENS, 1.0), (SpinChannel.MAGN, 3.0)):
             _monitor_stoner_factor(gchi0_q_full_sum, u_loc, v_nonloc, channel, mpi_dist_irrk, annealer)
             chi_q_r = sde_kernels.create_rpa_susceptibility(gchi0_q_full_sum, u_loc, v_nonloc, channel)
-            chi_q_r = _finish_physical_susceptibility(
+            chi_q_r, _ = _finish_physical_susceptibility(
                 chi_q_r,
                 mpi_dist_irrk,
                 annealer,
@@ -2363,7 +2384,7 @@ def calculate_self_energy_q(
     annealer = LambdaAnnealer() if config.stabilization.use_lambda_annealing else None
     # the pole ratio watches the density Bethe-Salpeter slices, which the bare-vertex modes do not solve
     pole_vertex = first_frequency_local_vertex() if comm.rank == 0 and not config.misc.bare_vertex else None
-    # one dict for the whole run warm-starts every channel's search from the previous iteration's lambda
+    # one dict for the whole run keeps every channel's last sum-rule root as its no-root fallback
     lambda_previous = None
     if config.stabilization.use_lambda_correction and not config.lambda_correction.perform_lambda_correction:
         lambda_previous = {}
