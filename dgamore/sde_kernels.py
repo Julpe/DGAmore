@@ -644,11 +644,13 @@ def contract_dc_vertex(
     :param components: The non-zero orbital components of the whole vertex, or ``None`` to find them in ``f_dc_loc``.
     :param outer_sum: The bubble summed over the fermionic frequencies outside the core box (no prefactor), for a
         vertex constant in its first frequency there, or ``None``.
-    :return: The contraction as a :class:`FourPoint` on the core fermionic box.
+    :return: The contraction as a :class:`FourPoint` on the core fermionic box (with ``config.box.use_shell_sde``, on
+        the vertex's whole second box, the core box and one shell column at each end).
     """
     # the stored full-box first index supplies the summed v' via F_{1dfe}(v,v') = F_{efd1}(v',v): the stored slots
     # (e,f,d,1) then pair directly with chi0's row pair (e,f) - the standard-product reversal F_{..fe} chi0_{ef..}
-    niv_out = min(f_dc_loc.niv_second, config.box.niv_core)
+    # with the shell Schwinger-Dyson equation the vertex carries one shell column at each end of its second axis
+    niv_out = f_dc_loc.niv_second if config.box.use_shell_sde else min(f_dc_loc.niv_second, config.box.niv_core)
     return gchi0_q.contract_first_pair_with_local_vertex(f_dc_loc, niv_out, components, outer_sum)
 
 
@@ -721,6 +723,42 @@ def attach_dc_interaction(contraction: FourPoint, u_loc: LocalInteraction, per_w
         "abcd->badc", copy=False
     )
     return kernel.scale(2.0 / config.sys.beta**2, copy=False)
+
+
+def split_shell_column(kernel: FourPoint) -> tuple[FourPoint, FourPoint]:
+    r"""
+    Splits a kernel whose fermionic box is the core box with one shell column at each end (the double-counting kernel
+    with ``config.box.use_shell_sde``, see :func:`~dgamore.local_sde.create_shell_column`) into its core box and its
+    shell column, which does not depend on the shell frequency.
+
+    :param kernel: The kernel on :math:`2 (n_{\nu,\mathrm{core}} + 1)` fermionic frequencies; freed.
+    :return: The tuple ``(core, shell)``: the kernel on the core box and its shell column without fermionic axis.
+    """
+    shell = kernel._clone_without_mat()
+    shell.mat = kernel.mat[..., 0].copy()
+    shell._num_vn_dimensions = 0
+    shell.update_original_shape()
+    core = kernel.cut_niv(kernel.niv - 1)
+    kernel.free()
+    return core, shell
+
+
+def join_shell_kernel(core: FourPoint, shell: FourPoint, niv: int) -> FourPoint:
+    r"""
+    Returns the kernel on :math:`2 n_{\nu}` fermionic frequencies that is ``core`` on its box and the
+    frequency-independent ``shell`` outside it, the kernel of the Schwinger-Dyson equation on the shell (``config.box.use_shell_sde``).
+
+    :param core: The kernel on the core fermionic box; freed.
+    :param shell: The kernel on the shell without fermionic axis; freed.
+    :param niv: Number of positive fermionic frequencies of the result.
+    :return: The joined kernel (full fermionic range).
+    """
+    kernel = shell.repeat_over_vn(niv, 1)
+    start = niv - core.niv
+    kernel.mat[..., start : start + 2 * core.niv] = core.mat
+    core.free()
+    shell.free()
+    return kernel
 
 
 def calculate_bare_dc_kernel(gchi0_q_full_sum: FourPoint, u_loc: LocalInteraction) -> FourPoint:
@@ -1116,7 +1154,7 @@ class ColumnSdeStream:
         :param node_comm: The node-local communicator whose ranks share the column work of their tasks, or ``None``
             for a rank working alone.
         """
-        niw, niv = config.box.niw_core, config.box.niv_core
+        niw, niv = config.box.niw_core, config.box.niv_sigma
         n_r = config.lattice.k_grid.nk_tot
         self._dist, self._dtype, self._by_frequency = mpi_dist_irrk, np.dtype(dtype), by_frequency
         self._chunk = SLICE_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
@@ -1201,7 +1239,7 @@ class ColumnSdeStream:
         rank, size = self._dist.my_rank, self._dist.mpi_size
         k_grid = config.lattice.k_grid
         n_r, nb = k_grid.nk_tot, config.sys.n_bands
-        niw, niv = config.box.niw_core, config.box.niv_core
+        niw, niv = config.box.niw_core, config.box.niv_sigma
         w0, w1 = w_window
         whole = w0 == 0 and w1 == niw + 1
         if w0 != self._w_next or not w0 < w1 <= niw + 1 or not (self._by_frequency or whole):
@@ -1448,7 +1486,7 @@ class ColumnSdeStream:
                 result[i] = symmetry_reduction.project_onto_point_group(result[i], *self._actions)
         del sends
 
-        full = MpiDistributor(ntasks=config.box.niv_core, comm=comm, sizes=np.bincount(owner, minlength=size)).gather(
+        full = MpiDistributor(ntasks=config.box.niv_sigma, comm=comm, sizes=np.bincount(owner, minlength=size)).gather(
             result
         )
         # the node's other ranks may still read their slabs of the window

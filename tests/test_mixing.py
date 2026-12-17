@@ -97,6 +97,7 @@ def make_config_mock(strategy: str = "linear", mixing: float = 0.5, n_hist: int 
     cfg.self_consistency.mixing = mixing
     cfg.self_consistency.mixing_history_length = n_hist
     cfg.box.niv_core = niv_core
+    cfg.box.niv_sigma = niv_core  # the mixed window is the self-energy box of the SDE
     cfg.logger = MagicMock()
     return cfg
 

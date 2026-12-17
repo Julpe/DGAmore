@@ -1035,6 +1035,7 @@ def estimate_peaks(
     bare_vertex: bool = False,
     n_symmetries: int = 0,
     n_point_operations: int = 0,
+    niv_sigma: int | None = None,
 ) -> dict[str, BranchPeak]:
     r"""
     Estimates the per-rank peak host-memory (in bytes) of the fast and lean code path of each memory-sensitive
@@ -1165,6 +1166,8 @@ def estimate_peaks(
         :func:`rank_input_bytes`).
     :param n_point_operations: Number of maps of each of the point group's actions, 0 without them (see
         :func:`rank_input_bytes`).
+    :param niv_sigma: Number of positive fermionic frequencies of the self-energy box of the SDE, the kernel and the
+        iterated window (``config.box.niv_sigma``); ``None`` for the core box.
     :return: A dict mapping each branch key to its :class:`BranchPeak`.
     """
     nb = n_bands
@@ -1173,7 +1176,12 @@ def estimate_peaks(
     vc = 2 * niv_core
     vf = 2 * niv_full
     vpp = 2 * niv_pp
-    niv_sde = niv_core + niw_core  # giwk window through the kernel/SDE section (post-bubble cut/re-share)
+    # the self-energy box of the SDE, the kernel and the iterated window: the core box, or the full one with the shell
+    # Schwinger-Dyson equation (config.box.niv_sigma)
+    niv_sigma = niv_core if niv_sigma is None else niv_sigma
+    shell = niv_sigma > niv_core
+    vs = 2 * niv_sigma
+    niv_sde = niv_sigma + niw_core  # giwk window through the kernel/SDE section (post-bubble cut/re-share)
 
     # the rank's irreducible-BZ q-count and full-BZ momentum share
     if rank is None:
@@ -1185,7 +1193,7 @@ def estimate_peaks(
 
     # Persistent per-rank baselines: giwk_full (niv_cut for the bubble, niv_core+niw_core for the kernel section) next
     # to the node-shared loop Sigma at niv_cut; sde adds a node-shared giwk.fft() copy; Eliashberg keeps one giwk_dga.
-    sigma_core = _giwk_rspace(nk_tot, nb, vc)
+    sigma_core = _giwk_rspace(nk_tot, nb, vs)
     sigma_full = _giwk_rspace(nk_tot, nb, 2 * niv_cut)
     giwk_bubble = scale * sigma_full
     giwk_sde = scale * _giwk_rspace(nk_tot, nb, 2 * niv_sde)
@@ -1210,7 +1218,7 @@ def estimate_peaks(
         jacobian_tracker_bytes(nk_irr, nb, vc, with_exact_jacobian) if with_jacobian_tracker else (0, 0)
     )
     sector_rows = nk_irr * nb**2 * vc
-    row_core = _giwk_rspace(share_k, nb, vc)  # this rank's mixed rows of a core window
+    row_core = _giwk_rspace(share_k, nb, vs)  # this rank's mixed rows of a core window
     previous = 0.5 if previous_proposal else 0.0
     # rank 0 also keeps the real-space interactions of both Hartree-Fock terms through the loop
     history_single, history_rows = 2 * interaction_bytes(nb, nk_tot, overhead), 0.0
@@ -1234,7 +1242,8 @@ def estimate_peaks(
     v_held = vc + 1 if summed else vf
     # rank 0 loads the double-counting vertex for itself once, before the first bubble, to see that it is constant
     # outside the core box
-    vertex_check = scale * _two_fermion_block(1, nb, wp, vf, vc) if summed else 0.0
+    vc_dc = vc + 2 if shell else vc  # the double-counting vertex carries one shell column at each end with the shell
+    vertex_check = scale * _two_fermion_block(1, nb, wp, vf, vc_dc) if summed else 0.0
     if n_ranks == 1:
         chi0q_baseline = baseline_bubble
         chi0q_shareable = giwk_bubble + sigma_shared
@@ -1278,12 +1287,14 @@ def estimate_peaks(
         # the aux sum's solve: the node windows of shared Bethe-Salpeter slices hold one more block per rank
         scale * 4 * core_block + overhead * _chiq_aux_transient(nb * nb * vc, nb),
         scale * (3 * core_block + KERNEL_GROUP_TRANSIENT * group_block),
+        # the core kernel joined with the shell one beside the inverse bubble
+        scale * (2 * core_block + _bubble_block(qi, nb, wp, vs)) if shell else 0.0,
     )
     # beside every stage: the bubble's two frequency sums and the loop's latest physical susceptibility of each channel
     chiq_aux_distributed += scale * 4 * _bubble_block(qi, nb, wp, 1)
     # One node-shared local vertex resident: f_dc_loc is niv_full x niv_core (summed index on the full box), the
     # surviving one a core-box square.
-    local_vertex_shared = scale * max(_two_fermion_block(1, nb, wp, vf, vc), _two_fermion_block(1, nb, wp, vc))
+    local_vertex_shared = scale * max(_two_fermion_block(1, nb, wp, vf, vc_dc), _two_fermion_block(1, nb, wp, vc))
     peaks["chiq_aux"] = BranchPeak(
         baseline=baseline_kernel_section + local_vertex_shared + rank_base,
         giwk_shareable=giwk_sde + sigma_shared + local_vertex_shared,
@@ -1298,7 +1309,7 @@ def estimate_peaks(
     # copy, an unfold batch of full-BZ columns with the operand chunk and partials, the busiest rank's real-space slabs.
     # the rank's own column tasks (the busiest rank's without a rank): a rank without tasks holds no column, round or
     # slab, but sends its rows of the other ranks' rounds
-    _, sde_bounds, _ = column_sde_schedule(niw_core, niv_core, n_ranks)
+    _, sde_bounds, _ = column_sde_schedule(niw_core, niv_sigma, n_ranks)
     sde_load = np.diff(sde_bounds)
     sde_task = DTYPE_BYTES * _bubble_block(nk_irr, nb, 1, SDE_W_BLOCK)
     sde_tasks_most = min(max(1, chunk_budgets.sde // sde_task), int(np.max(sde_load)))
@@ -1319,9 +1330,9 @@ def estimate_peaks(
     # the node's ranks share one batch of the busiest rank and, split by rows, its sums; alone each rank holds its own
     sde_node_work = column_work(sde_tasks_most) if chunk_budgets.sde_node else 0.0
     # every rank's results, running sums and receive buffers, without the task buffers of its column work
-    held = column_sde_rank_slabs(niw_core, niv_core, n_ranks) - 2 * (sde_load > 0)
+    held = column_sde_rank_slabs(niw_core, niv_sigma, n_ranks) - 2 * (sde_load > 0)
     sde_slabs = (np.max(held) if rank is None else held[rank]) * sde_slab
-    sde_distributed = scale * _bubble_block(qi, nb, wp, vc) + overhead * (
+    sde_distributed = scale * _bubble_block(qi, nb, wp, vs) + overhead * (
         (sde_tasks + sde_tasks_most * qi / nk_irr) * sde_task + sde_slabs
     )
     if not chunk_budgets.sde_node and sde_tasks > 0:
@@ -1613,11 +1624,17 @@ def estimate_peaks(
             remote_single=sigma_shared,
         )
 
-    # Rank-0-serial local SDE (verify-only): the first channel's gamma, gchi and F (niv_full x niv_core) next to the
-    # second's gchi plus three core blocks of its inversions, or next to its gamma, gchi and F (measured)
+    # Rank 0 keeps the first channel's vertex through the second inversion. Both finished vertices are
+    # resident during orbital symmetrization, which makes one extra copy.
     l_core = _two_fermion_block(1, nb, wp, vc)
-    f_full = _two_fermion_block(1, nb, wp, vf, vc)
-    local_single = scale * max(4 * l_core + (3 if symmetrize_orbitals else 2) * f_full, 6 * l_core + f_full)
+    f_full = _two_fermion_block(1, nb, wp, vf, vc_dc)
+    vertices = (3 if symmetrize_orbitals else 2) * f_full
+    if shell:
+        # The second solve holds one shell column and one bosonic slice beside the two expanded vertices.
+        column = _bubble_block(1, nb, wp, vf)
+        block = _two_fermion_block(1, nb, 1, vf, vc)
+        vertices = max(vertices, 2 * f_full + column + block)
+    local_single = scale * max(4 * l_core + vertices, 6 * l_core + f_full)
     peaks["local"] = BranchPeak(
         baseline=rank_base,
         giwk_shareable=0.0,

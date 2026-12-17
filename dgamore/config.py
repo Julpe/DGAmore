@@ -65,6 +65,10 @@ class BoxConfig:
         ``niv_dmft - niv_core - niw_core``.
     :ivar int niv_full: Number of positive fermionic full-region frequencies (core + shell).
     :ivar int niv_dmft: Number of positive fermionic frequencies available in the DMFT 1-particle input.
+    :ivar bool use_shell_sde: Whether the non-local Schwinger-Dyson equation also yields the self-energy on the shell
+        frequencies, with the three-leg vertex :math:`\gamma^{*}_{r} = 1` there (the local irreducible vertex padded with
+        :math:`U_{r}`, as in the shell correction of the susceptibility); otherwise the shell carries the DMFT
+        self-energy.
     """
 
     def __init__(self):
@@ -73,6 +77,14 @@ class BoxConfig:
         self.niv_shell: int = 0
         self.niv_full: int = 0
         self.niv_dmft: int = 0
+        self.use_shell_sde: bool = False
+
+    @property
+    def niv_sigma(self) -> int:
+        """Number of positive fermionic frequencies on which the Schwinger-Dyson equation yields the non-local
+        self-energy and the self-consistency stores its iterate: ``niv_full`` with ``use_shell_sde``, else
+        ``niv_core``."""
+        return self.niv_full if self.use_shell_sde else self.niv_core
 
 
 class LatticeConfig:
@@ -420,3 +432,12 @@ self_consistency: SelfConsistencyConfig = SelfConsistencyConfig()
 stabilization: StabilizationConfig = StabilizationConfig()
 eliashberg: EliashbergConfig = EliashbergConfig()
 ana_cont: AnaContConfig = AnaContConfig()
+
+
+def validate_shell_sde() -> None:
+    """Reject Jacobian options with the shell SDE before the run starts."""
+    if box.use_shell_sde and (stabilization.use_jacobian_stabilization or stabilization.use_exact_jacobian):
+        raise ValueError(
+            "box_sizes.use_shell_sde requires both stabilization.use_jacobian_stabilization and "
+            "stabilization.use_exact_jacobian to be False."
+        )

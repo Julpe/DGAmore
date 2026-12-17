@@ -28,7 +28,7 @@ def positive_core(sigma: SelfEnergy) -> np.ndarray:
     :param sigma: The self-energy.
     :return: Its positive core window.
     """
-    core = sigma.mat[..., sigma.niv : sigma.niv + config.box.niv_core]
+    core = sigma.mat[..., sigma.niv : sigma.niv + config.box.niv_sigma]
     return core.reshape(-1, *core.shape[-3:])
 
 
@@ -117,12 +117,12 @@ def core_pair(sigma_new: SelfEnergy, sigma_old: SelfEnergy, copy: bool = True) -
         reads them while both self-energies stay unchanged.
     :return: The iterate and the raw proposal, cut to the core window.
     """
-    niv_core = config.box.niv_core
+    niv_sigma = config.box.niv_sigma
     compressed = [sigma.has_compressed_q_dimension for sigma in (sigma_new, sigma_old)]
     sigma_old.decompress_q_dimension()
     sigma_new.decompress_q_dimension()
-    proposal = sigma_new.mat[..., sigma_new.niv - niv_core : sigma_new.niv + niv_core]
-    iterate = np.broadcast_to(sigma_old.mat[..., sigma_old.niv - niv_core : sigma_old.niv + niv_core], proposal.shape)
+    proposal = sigma_new.mat[..., sigma_new.niv - niv_sigma : sigma_new.niv + niv_sigma]
+    iterate = np.broadcast_to(sigma_old.mat[..., sigma_old.niv - niv_sigma : sigma_old.niv + niv_sigma], proposal.shape)
     if copy:
         iterate, proposal = iterate.copy(), proposal.copy()
     for sigma, was_compressed in zip((sigma_new, sigma_old), compressed):
@@ -327,12 +327,12 @@ def apply_mixing_strategy(
 
     last_results, last_proposals, residual = [], [], None
     if tracker is not None or mixing_history is not None:
-        niv_core = config.box.niv_core
+        niv_sigma = config.box.niv_sigma
         # only a history of windows copies the pair; a tracker's history holds its sector vectors
         iterate, proposal_raw = core_pair(sigma_new, sigma_old, copy=mixing_history is not None and tracker is None)
         sigma_old.decompress_q_dimension()
         sigma_new.decompress_q_dimension()
-        core_window = slice(sigma_new.niv - niv_core, sigma_new.niv + niv_core)
+        core_window = slice(sigma_new.niv - niv_sigma, sigma_new.niv + niv_sigma)
         proposal_used = proposal_raw
         if tracker is not None and tracker.active:
             # the raw proposal is a view of the core window the reflected one overwrites
@@ -435,13 +435,13 @@ def apply_mixing_strategy(
         # Update the new self energy; with a tracker the core window takes the linear step and the history's
         # correction to it, unfolded once from the tracker's coordinates
         niv = sigma_new.niv
-        niv_core = config.box.niv_core
+        niv_sigma = config.box.niv_sigma
         if tracker is None:
-            sigma_new.mat[..., niv - niv_core : niv + niv_core] = iterate + update.reshape(shape)
+            sigma_new.mat[..., niv - niv_sigma : niv + niv_sigma] = iterate + update.reshape(shape)
         else:
             update -= p_config * f_i
             correction = tracker.unfold(update, iterate.shape)
-            _step_core_window(sigma_new.mat[..., niv - niv_core : niv + niv_core], iterate, p_config, correction)
+            _step_core_window(sigma_new.mat[..., niv - niv_sigma : niv + niv_sigma], iterate, p_config, correction)
 
         logger.info(f"Pulay mixing applied (m={n_hist}, alpha={p_config:.3f}, norm_f={norm_f:.3e}).")
 
@@ -512,13 +512,13 @@ def apply_mixing_strategy(
         # Update the new self energy; with a tracker the core window takes the linear step and the history's
         # correction to it, unfolded once from the tracker's coordinates
         niv = sigma_new.niv
-        niv_core = config.box.niv_core
+        niv_sigma = config.box.niv_sigma
         if tracker is None:
-            sigma_new.mat[..., niv - niv_core : niv + niv_core] = candidate.reshape(shape)
+            sigma_new.mat[..., niv - niv_sigma : niv + niv_sigma] = candidate.reshape(shape)
         else:
             update -= p_config * f_vec
             correction = tracker.unfold(update, iterate.shape)
-            _step_core_window(sigma_new.mat[..., niv - niv_core : niv + niv_core], iterate, p_config, correction)
+            _step_core_window(sigma_new.mat[..., niv - niv_sigma : niv + niv_sigma], iterate, p_config, correction)
 
         logger.info(f"Anderson acceleration applied (m={n_hist}, alpha={p_config:.3f}, norm_f={norm_f:.3e}).")
 

@@ -962,6 +962,20 @@ def test_local_step_is_flagless_single_rank_and_band_heavy(niv_full, symmetrize)
     assert bp.off_single == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("symmetrize", [False, True])
+def test_local_peak_includes_shell_columns(symmetrize):
+    """The second channel retains the first channel's expanded vertex throughout the solve."""
+    params = {**BASE, "niv_full": 500, "niv_sigma": 500, "niv_cut": 540, "niv_dmft": 600}
+    peak = estimate_peaks(**params, symmetrize_orbitals=symmetrize)["local"]
+    w, vc, vf = BASE["niw_core"] + 1, 2 * BASE["niv_core"], 2 * params["niv_full"]
+    core = w * vc**2
+    expanded = w * vf * (vc + 2)
+    # Two preallocated vertices, one shell column and one bosonic slice of the core columns.
+    solve = 2 * expanded + w * vf + vf * vc
+    expected = 4 * core + max(solve, (3 if symmetrize else 2) * expanded)
+    assert peak.off_single == SCALE * expected + _v_single(params)
+
+
 def test_dynamic_chunk_budget_scales_floors_and_caps():
     """The dynamic chunk budget grows with free memory per node rank, floored and capped at the class constants."""
     floor, cap = SLICE_CHUNK_BYTES, MAX_SLICE_CHUNK_BYTES

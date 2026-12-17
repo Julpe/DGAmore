@@ -644,10 +644,12 @@ def calculate_sigma_kernel_r_q(
     static_magn: list | None = None,
     last_chi: dict | None = None,
     node_comm: MPI.Comm | None = None,
+    shell_kernel: FourPoint | None = None,
 ) -> FourPoint | None:
     r"""
     Adds the kernel for the self-energy calculation in a specific spin channel, times ``weight``, to ``kernel`` in
-    place. Solves the ladder of :math:`\Gamma_{r}` without the :math:`U_{r}` shift (see
+    place, and its value at a unit three-leg vertex (see :func:`~dgamore.sde_kernels.calculate_rpa_kernel_r_q`) to
+    ``shell_kernel``. Solves the ladder of :math:`\Gamma_{r}` without the :math:`U_{r}` shift (see
     :func:`~dgamore.sde_kernels.create_auxiliary_chi_r_q_sum` with ``subtract_u`` False) and builds from it the
     three-leg vertex, the shell-corrected physical susceptibility (see
     :func:`~dgamore.sde_kernels.create_shell_corrected_chi_from_gamma_ladder`) and the kernel (see
@@ -692,6 +694,8 @@ def calculate_sigma_kernel_r_q(
         :func:`_finish_physical_susceptibility`), or ``None``.
     :param node_comm: The node-local communicator whose ranks may share the Bethe-Salpeter slices (see
         :func:`~dgamore.sde_kernels.create_auxiliary_chi_r_q_sum`), or None.
+    :param shell_kernel: The kernel of the shell frequencies accumulated over the channels (no fermionic axis, see
+        ``config.box.use_shell_sde``), where the three-leg vertex is one, or ``None``.
     :return: ``kernel``.
     """
     logger = config.logger
@@ -744,6 +748,8 @@ def calculate_sigma_kernel_r_q(
         # susceptibility itself, so no middle forms the term carrying (1 - U_r X)^-1
         chi_shell = chi_phys_q_r
     parts = (gchi0_q_full_sum, gchi0_q_core_sum, u_loc, v_nonloc, chi_shell, chi_phys_q_r)
+    if shell_kernel is not None:
+        shell_kernel.add(sde_kernels.calculate_rpa_kernel_r_q(chi_phys_q_r, v_nonloc, u_loc).scale(weight), copy=False)
 
     if kernel is not None:
         middle_q_r = sde_kernels.create_kernel_middle(x_g, *parts, mass=mass)
@@ -999,7 +1005,7 @@ def get_starting_sigma(default_sigma: SelfEnergy) -> tuple[SelfEnergy, int, bool
     kind = "interpolated" if config.self_consistency.use_interpolated_sigma else "not interpolated"
     config.logger.info(f"Starting the self-consistency from the {kind} sigma.")
     mat = np.load(max_file)
-    sigma = SelfEnergy(mat, mat.shape[:3], True, False, beta=config.sys.beta).cut_niv(config.box.niv_core)
+    sigma = SelfEnergy(mat, mat.shape[:3], True, False, beta=config.sys.beta).cut_niv(config.box.niv_sigma)
     sigma = sigma.interpolate_q_grid(config.lattice.k_grid.nk, False)
     if _has_point_group_covariance(default_sigma.mat):
         if not _has_point_group_covariance(sigma.compress_q_dimension().mat, bound=1e-12):
@@ -1297,7 +1303,7 @@ def _build_iterate_window(
     frequency (see :meth:`SelfEnergy.shell_offset_from`), and takes the mixed core again. Every element holds the bits
     of the mixing of the whole concatenated self-energies. Collective over ``node_comm``.
 
-    :param core: This node's shared core window ``[k, o1, o2, 2 niv_core]`` of the mixed rows.
+    :param core: This node's shared core window ``[k, o1, o2, 2 niv_sigma]`` of the mixed rows.
     :param sigma_old: The previous iterate (compressed momentum axis), on the whole grid or momentum-local.
     :param shell: The tuple ``(donor, offset, average, donor_old, damped, alpha)`` of the proposal's shell donor, its
         shell offset ``[k, o1, o2]`` (every momentum), whether its shell is averaged with its time-reversed partner,
@@ -1347,7 +1353,7 @@ def _build_iterate_window(
 class _Proposal:
     r"""
     The raw self-energy proposal of one iteration as a rank of rank 0's node holds it: the finished core window
-    ``[k, o1, o2, 2 niv_core]`` (compressed momentum axis) in a shared window of the node, and on rank 0 the
+    ``[k, o1, o2, 2 niv_sigma]`` (compressed momentum axis) in a shared window of the node, and on rank 0 the
     momentum-local donor of the shell frequencies, the shell offset ``[k, o1, o2]``, whether the shell is averaged
     with its time-reversed partner and the largest change of the core's average. The shell frequencies are never
     held: every node builds them for the next iterate (see :func:`_build_iterate_window`).
@@ -1499,7 +1505,7 @@ def calculate_sigma_proposal(
     :param v_nonloc_full: The non-local interaction on the full q-grid (for the Hartree/Fock term); only read on
         rank 0.
     :param sigma_dmft: The DMFT self-energy (cut to the loop's niv), providing the high-frequency tail.
-    :param delta_sigma: The DMFT-minus-local noise-removal term on the core box (zero in the bare-vertex modes).
+    :param delta_sigma: The DMFT-minus-local noise-removal term on the self-energy box (zero in the bare-vertex modes).
     :param my_irr_q_list: This rank's irreducible q-point list.
     :param mpi_dist_irrk: MPI distributor over the irreducible BZ q-points (see :class:`MpiDistributor`).
     :param comm: The MPI communicator.
@@ -1545,7 +1551,7 @@ def calculate_sigma_proposal(
     # an orbital permutation that transposes the dispersion halves the bubble's orbital components and reaches the
     # Bethe-Salpeter slices of both channels
     involution = sde_kernels.orbital_involution(config.lattice.hamiltonian.get_ek(), config.sys.correlated_orbitals)
-    niv_sde, cut = config.box.niv_core + config.box.niw_core, []
+    niv_sde, cut = config.box.niv_sigma + config.box.niw_core, []
 
     def release() -> None:
         """Cuts giwk to the box of the kernels and the SDE into a smaller node window and frees the full one, as
@@ -1644,7 +1650,7 @@ def calculate_sigma_proposal(
         if kernel is not None and config.misc.do_rpa:
             tail_moment = _sde_tail_moment(kernel, mpi_dist_irrk)
         if kernel is not None:
-            kernel = kernel.repeat_over_vn(config.box.niv_core, 1)
+            kernel = kernel.repeat_over_vn(config.box.niv_sigma, 1)
     else:
         logger.log_memory_usage("Gchi0_q_core", gchi0_q_core, comm.size)
 
@@ -1655,6 +1661,16 @@ def calculate_sigma_proposal(
             kernel = sde_kernels.attach_dc_interaction(dc_contraction, u_loc)
             dc_contraction.free()
             logger.info("Calculated double-counting kernel.")
+        # the shell Schwinger-Dyson equation takes the double-counting kernel's shell column and the channels' kernels
+        # at a unit three-leg vertex on the shell
+        shell_kernel = None
+        if kernel is not None and config.box.niv_sigma > config.box.niv_core:
+            if kernel.niv != config.box.niv_core + 1:
+                raise ValueError(
+                    "box_sizes.use_shell_sde needs the shell column of the local double-counting vertex: rerun the "
+                    "local part with the switch on."
+                )
+            kernel, shell_kernel = sde_kernels.split_shell_column(kernel)
 
         gchi0_q_core_sum = gchi0_q_core.sum_over_all_vn(config.sys.beta).scale(1.0 / config.sys.beta)
         gchi0_q_core_inv = gchi0_q_core.invert(copy=False)
@@ -1695,6 +1711,7 @@ def calculate_sigma_proposal(
             involution=involution,
             last_chi=last_chi,
             node_comm=shared_node_comm,
+            shell_kernel=shell_kernel,
         )
         gamma_dens.mat = None
         if gamma_dens_win is None:
@@ -1725,7 +1742,10 @@ def calculate_sigma_proposal(
             static_magn=static_magn,
             last_chi=last_chi,
             node_comm=shared_node_comm,
+            shell_kernel=shell_kernel,
         )
+        if shell_kernel is not None:
+            kernel = sde_kernels.join_shell_kernel(kernel, shell_kernel, config.box.niv_sigma)
         gchi0_q_core_inv.free()
         gchi0_q_full_sum.free()
         gchi0_q_core_sum.free()
@@ -2203,6 +2223,7 @@ def calculate_self_energy_q(
     :return: The converged (or last-iteration) momentum-dependent DGA :class:`SelfEnergy` on rank 0; ``None`` on every
         other rank.
     """
+    config.validate_shell_sde()
     logger = config.logger
 
     logger.info("Starting with non-local DGA routine.")
@@ -2364,7 +2385,9 @@ def calculate_self_energy_q(
 
     # the bare-vertex modes add no noise-removal term: their self-energy is the one of their RPA kernels alone
     reference = sigma_dmft if config.misc.bare_vertex else sigma_local
-    delta_sigma = sigma_dmft.cut_niv(config.box.niv_core) - reference.cut_niv(config.box.niv_core)
+    # on the shell the local self-energy takes the unit three-leg vertex of the shell Schwinger-Dyson equation, so the
+    # term restores the local part of what the bosonic box cuts off (see get_loc_self_energy_vrg)
+    delta_sigma = sigma_dmft.cut_niv(config.box.niv_sigma) - reference.cut_niv(config.box.niv_sigma)
 
     # only rank 0 finishes the proposal with the Hartree-Fock term, which reads the full q-grid interaction; the first
     # proposal transforms the interactions of both terms for the whole loop
@@ -2482,7 +2505,7 @@ def calculate_self_energy_q(
         rows, owners, beta = layout.rows, layout.owners, config.sys.beta
         old_mat = sigma_old.compress_q_dimension().mat
         n_old = old_mat.shape[-1] // 2
-        old_core = old_mat[..., n_old - config.box.niv_core : n_old + config.box.niv_core]
+        old_core = old_mat[..., n_old - config.box.niv_sigma : n_old + config.box.niv_sigma]
         new_rows = old_rows = None
         if owners is not None:
             new_rows = SelfEnergy(core[rows], (rows.stop - rows.start, 1, 1), True, True, calc_smom=False, beta=beta)
@@ -2522,7 +2545,7 @@ def calculate_self_energy_q(
             if damped_step:
                 core[rows] = mixed.compress_q_dimension().mat
             # Post-mixing step residual (the historical convergence measure; shrinks with the mixing parameter)
-            positive = core[rows][..., config.box.niv_core :]
+            positive = core[rows][..., config.box.niv_sigma :]
             relative_residual = mixing.relative_core_residual(positive, mixing.positive_core(old_rows), owners)
             mixed = new_rows = old_rows = None
         alpha = tracker.p_eff if tracker is not None else config.self_consistency.mixing

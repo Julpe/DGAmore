@@ -765,7 +765,7 @@ def autodetect_memory_settings(comm: MPI.Comm) -> memory_estimator.ChunkBudgets:
     node_comm.Free()
     nodes = {root: [ranks, node_free[root]] for root, ranks in node_ranks.items()}
     nk_irr, nk_tot = config.lattice.k_grid.nk_irr, config.lattice.k_grid.nk_tot
-    niw, niv = config.box.niw_core, config.box.niv_core
+    niw, niv = config.box.niw_core, config.box.niv_sigma
     sde_tasks = np.diff(memory_estimator.column_sde_schedule(niw, niv, comm.size)[1])
     sde_slabs = memory_estimator.column_sde_rank_slabs(niw, niv, comm.size)
 
@@ -795,6 +795,7 @@ def autodetect_memory_settings(comm: MPI.Comm) -> memory_estimator.ChunkBudgets:
         nk_irr=nk_irr,
         niw_core=config.box.niw_core,
         niv_core=config.box.niv_core,
+        niv_sigma=config.box.niv_sigma,
         niv_full=config.box.niv_full,
         niv_cut=niv_cut,
         niv_dmft=config.box.niv_dmft,

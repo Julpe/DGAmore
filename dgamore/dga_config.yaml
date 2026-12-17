@@ -3,6 +3,8 @@ box_sizes:
   niv_core: -1 # Number of fermionic frequencies used from G2(w,v,v'); default: -1 (all)
   niv_shell: 0 # Number of fermionic frequencies used for explicit asymptotics. If left at 0, no asymptotics are used;
   # -1 takes the largest shell the DMFT input allows (niv_dmft - niv_core - niw_core), larger values are clamped to it. Default: 0
+  use_shell_sde: False # If True, the non-local SDE also yields the self-energy on the shell (niv_core to niv_full) with a unit three-leg
+  # vertex there; otherwise the shell carries the DMFT self-energy. Requires use_jacobian_stabilization and use_exact_jacobian off.
 
 lattice:
   symmetries: "auto" # Specify lattice symmetry group. For availability, check out the file 'brillouin_zone.py'
@@ -16,7 +18,7 @@ lattice:
 
 self_consistency:
   max_iter: 20 # Maximum number of iterations
-  epsilon: 1e-4 # Convergence criterion: relative L2 residual of the self-energy over the positive fermionic core frequencies (niv_core)
+  epsilon: 1e-4 # Convergence criterion: relative L2 residual of the self-energy over the positive fermionic frequencies of the iterated box (niv_sigma)
   mixing: 0.2 # Linear Mixing parameter for the self-energy: sigma_new = mixing * sigma_new + (1 - mixing) * sigma_old. Used in
   # every iteration for 'linear'; 'pulay' and 'anderson' use it for their warm-up iterations and to damp the accelerated update.
   mixing_strategy: "linear" # Available mixing strategies: "linear", "pulay" or "anderson".

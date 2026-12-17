@@ -28,6 +28,7 @@ The first section governs the frequency box sizes used throughout the calculatio
      niw_core: -1 # int
      niv_core: -1 # int
      niv_shell: 0 # int
+     use_shell_sde: False # bool
 
 The "core" region defines the frequency box on which the Bethe-Salpeter and Schwinger-Dyson equations are solved
 explicitly, while the "shell" region sets the size of the asymptotic tails used for the vertex reconstruction
@@ -38,6 +39,26 @@ full number of positive frequencies available from the DMFT calculation; if a sm
 vertices are cut down to the specified size. Setting ``niv_shell`` to ``-1`` takes the largest shell the
 one-particle DMFT box admits, ``niv_dmft - niv_core - niw_core``, since the bubble on the full box reads the
 Green's function up to ``niv_full + niw_core``; a larger ``niv_shell`` is clamped to that value.
+
+By default the non-local Schwinger-Dyson equation yields the self-energy on the core box only, and the frequencies
+beyond it carry the DMFT self-energy. With ``use_shell_sde`` the equation also runs over the shell, ``niv_core`` to
+``niv_full``, under the same assumption the shell correction of the susceptibilities makes there: the local
+irreducible vertex is the bare interaction, :math:`\Gamma_{r} = U_{r}`, so the auxiliary three-leg vertex is one,
+:math:`\gamma^{*}_{r} = 1`. The channel kernel then reduces to
+:math:`-\mathcal{U}^{\mathbf{q}}_{r}\chi^{\mathrm{phys};\mathrm{q}}_{r}\mathcal{U}^{\mathbf{q}}_{r}` and the
+double-counting kernel to the shell column of the padded local full vertex,
+:math:`F_{r}^{\nu'\nu_{\mathrm{s}}} = \gamma^{*}_{r}(\nu')\,W_{r}` with :math:`W_{r} = U_{r} - U_{r}\chi_{r}U_{r}`;
+neither depends on the shell frequency. The local self-energy takes the same unit three-leg vertex on the shell, so
+the noise-removal term :math:`\Sigma_{\mathrm{DMFT}} - \Sigma_{\mathrm{loc}}` there restores the local part of what
+the bosonic box cuts off. The DMFT self-energy starts at ``niv_full``.
+The self-consistency stores and mixes the self-energy on the whole ``niv_full`` box, and the
+self-energy kernel grows by the factor ``niv_full / niv_core``. The local part must run with the switch on, since it
+writes the shell column into ``f_dc_loc``. A non-local step with the switch and a vertex without that column stops
+with an error. Without a shell the frequency range stays unchanged.
+
+The shell SDE does not support Jacobian tracking or exact Jacobian calculations. When ``use_shell_sde`` is enabled,
+both ``stabilization.use_jacobian_stabilization`` and ``stabilization.use_exact_jacobian`` must be ``False``.
+The configuration check rejects either conflict even when ``niv_shell`` is zero.
 
 Lattice and symmetries
 -----------------------
@@ -142,10 +163,11 @@ The ``max_iter`` field puts an upper limit on the number of iterations; if the s
 then, the loop stops and the program exits. The non-local self-energy is written to the output folder for every
 iteration. Convergence itself is judged by ``epsilon`` through three relative residuals of the Schwinger-Dyson
 iteration, each taken over the full momentum grid, all orbital combinations and the positive fermionic frequencies of
-the core box (reported in the log every iteration): the *step* residual (the norm of the change of the mixed
-self-energy between consecutive iterations, divided by the norm of the previous one), the *proposal step* residual
-(the same between the un-mixed proposals of consecutive iterations) and the *map* residual (the distance of the
-proposal from the iterate it was computed from). The real and the imaginary part are measured separately, each
+the iterated box (core plus shell with ``use_shell_sde``, core otherwise). The log reports all three residuals.
+The *step* residual measures the norm of the change between consecutive mixed self-energies divided by the norm
+of the previous one. The *proposal step* residual compares consecutive un-mixed proposals in the same way.
+The *map* residual compares the proposal with the iterate it was computed from.
+The real and the imaginary part are measured separately, each
 against its own norm, and the larger of the two is the residual. All three must fall below ``epsilon``, and the
 chemical potential must also settle, changing by less than a small temperature-dependent threshold between
 iterations. With ``use_jacobian_stabilization`` on, the step residual of a damped step is rescaled to the configured
