@@ -30,9 +30,11 @@ import numpy as np
 from mpi4py import MPI
 from scipy import optimize as opt
 from scipy.linalg import block_diag
+from scipy.linalg.blas import zsyrk
 
 from dgamore import config, output_files
 from dgamore.four_point import FourPoint
+from dgamore.interaction import LocalInteraction
 from dgamore.local_four_point import LocalFourPoint
 from dgamore.mpi_utils import MpiDistributor
 from dgamore.n_point_base import SpinChannel
@@ -47,11 +49,12 @@ class LambdaCorrection:
     The per-iteration correction writes each channel's :math:`\lambda` into its caller's ``lambda_previous`` dict.
     """
 
-    _BRACKET_OFFSET = 1e-6  # relative offset of each bracket end inside the branch
-    _BRACKET_DELTA = 0.1  # offset above the lower end of the first open upper end and of the open-branch fallback
+    _BRACKET_OFFSET = 1e-6  # relative offset of the scan's start above the static bound
+    _BRACKET_DELTA = 0.1  # offset above the static bound of the no-root fallback when zero lies below the bound
     _BRACKET_XTOL = 1e-7  # absolute tolerance of Brent's method on lambda
-    _MAX_BRACKET_DOUBLINGS = 60  # doublings of the open upper end's distance from the lower one before giving up
-    _BRACKET_SCAN_POINTS = 64  # equal steps scanned across a closed branch whose upper end has no sign change
+    _SCAN_FINE_POINTS = 200  # geometric scan offsets from 1e-6 to 1 above the start
+    _SCAN_STEP = 0.005  # equal scan steps beyond offset 1, finer than the sign windows a complex chi leaves
+    _SCAN_REACH = 40.0  # largest scan offset above the start before the no-root fallback
 
     @staticmethod
     def get_lambda_start(chi_r: np.ndarray) -> float:
@@ -66,28 +69,6 @@ class LambdaCorrection:
         """
         w0 = chi_r.shape[-1] // 2
         return -np.min(1.0 / chi_r[..., w0].real)
-
-    @staticmethod
-    def get_lambda_branch(chi_r: np.ndarray) -> tuple[float, float]:
-        r"""
-        Returns the interval of :math:`\lambda` that carries the physical root of the sum-rule function
-        :math:`\sum_{\mathrm{q}} (1/\chi^{\mathrm{q}}_{r} + \lambda)^{-1}`, chosen so the corrected susceptibility is
-        positive at :math:`\omega = 0` and keeps a positive real part at every finite-frequency entry that had one. Its
-        lower end is the larger of the static bound (:meth:`get_lambda_start`) and the largest
-        :math:`-\mathrm{Re}(1/\chi^{\mathrm{q}}_{r})` over the :math:`\omega \neq 0` entries with a positive real part;
-        its upper end is the smallest pole :math:`-1/\mathrm{Re}\,\chi^{\mathrm{q}}_{r}` above it of an entry with a
-        negative real part, infinite when there is none.
-
-        :param chi_r: Physical susceptibility in the irreducible BZ with a trailing bosonic frequency axis,
-            shape ``[q, w]``.
-        :return: A tuple of (i) the lower end of the branch and (ii) the next pole above it, infinite when no entry
-            places one there.
-        """
-        lower = float(LambdaCorrection.get_lambda_start(chi_r))
-        finite = np.delete(chi_r, chi_r.shape[-1] // 2, axis=-1)
-        lower = max(lower, float(np.max(-(1.0 / finite[finite.real > 0.0]).real, initial=-np.inf)))
-        poles = -1.0 / chi_r.real[chi_r.real < 0.0]
-        return lower, float(np.min(poles, initial=np.inf, where=poles > lower))
 
     @staticmethod
     def apply_lambda(chi_r: np.ndarray, lambda_: float) -> np.ndarray:
@@ -152,89 +133,50 @@ class LambdaCorrection:
     ) -> tuple[float, bool]:
         r"""
         Finds :math:`\lambda` such that the momentum-summed corrected susceptibility matches the local sum
-        ``chi_r_loc_sum`` by bracketing the root inside the branch of :meth:`get_lambda_branch`, where the sum-rule
-        residual falls off from the lower end, and solving with Brent's method on the residual in double precision. Both
-        bracket ends sit a relative ``1e-6`` inside the branch; a ``lambda_previous`` inside the branch halves the
-        bracket, an open upper end is moved outward by doubling its distance from the lower end until the residual turns
-        negative (at most ``_MAX_BRACKET_DOUBLINGS`` times, else the no-root fallback is taken), and a closed upper end
-        whose residual is not negative is replaced by the first of ``64`` equal steps across the branch that is.
+        ``chi_r_loc_sum``: the first sign change of the sum-rule residual above the static bound
+        (:meth:`get_lambda_start`), the root the Newton search of :meth:`find_lambda` walks towards from that bound.
+        The residual is evaluated in double precision from a relative ``1e-6`` above the bound on, at offsets that grow
+        geometrically from ``1e-6`` to ``1`` in ``_SCAN_FINE_POINTS`` points and then in steps of ``_SCAN_STEP`` up to
+        ``_SCAN_REACH``; Brent's method solves on the first step that turns it negative. A complex entry only bends the
+        residual around :math:`-\mathrm{Re}(1/\chi^{\mathrm{q}}_{r})` without a pole, so the scan passes it.
 
         :param chi_r_mat: Physical susceptibility in the irreducible BZ, shape ``[q, w]``.
         :param chi_r_loc_sum: Target value: the local susceptibility sum (already divided by :math:`\beta`).
-        :param lambda_previous: The previous iteration's :math:`\lambda`, a genuine sum-rule root, which halves the
-            bracket when it lies inside the branch.
-        :return: A tuple of (i) the :math:`\lambda` solving the sum rule inside the branch, or, when the residual has no
-            sign change there, the no-root fallback, and (ii) whether that fallback was taken. The fallback is
-            ``lambda_previous`` when it lies inside the branch, else the neutral value: zero when zero lies inside the
-            branch, the branch midpoint on a closed branch, or the lower end plus ``_BRACKET_DELTA`` on an open one.
+        :param lambda_previous: The previous iteration's :math:`\lambda`, a genuine sum-rule root, kept when the scan
+            finds no sign change.
+        :return: A tuple of (i) the :math:`\lambda` solving the sum rule, or, when the residual has no sign change
+            within the scan, the no-root fallback, and (ii) whether that fallback was taken. The fallback is
+            ``lambda_previous`` when it lies above the static bound, else zero when zero does, else the bound plus
+            ``_BRACKET_DELTA``.
         """
         chi_r_mat = chi_r_mat.astype(np.complex128, copy=False)
-        lambda_lo, lambda_hi = LambdaCorrection.get_lambda_branch(chi_r_mat)
         factor = 1 / config.sys.beta / config.lattice.k_grid.nk_tot
-        offset = LambdaCorrection._BRACKET_OFFSET
+        counts = config.lattice.k_grid.irrk_count[:, None]
 
         def residual(lambda_: float) -> float:
-            chi_lam = LambdaCorrection.apply_lambda(chi_r_mat, lambda_)
-            return ((config.lattice.k_grid.irrk_count[:, None] * chi_lam).sum() * factor - chi_r_loc_sum).real
+            return ((counts * LambdaCorrection.apply_lambda(chi_r_mat, lambda_)).sum() * factor - chi_r_loc_sum).real
 
-        lower = lambda_lo + offset * max(1.0, abs(lambda_lo))
-        upper = np.inf if np.isinf(lambda_hi) else lambda_hi - offset * max(1.0, abs(lambda_hi))
-        branch_lower, branch_upper = lower, upper
+        lambda_lo = float(LambdaCorrection.get_lambda_start(chi_r_mat))
+        lower = lambda_lo + LambdaCorrection._BRACKET_OFFSET * max(1.0, abs(lambda_lo))
+        if residual(lower) > 0.0:
+            fine = np.geomspace(1e-6, 1.0, LambdaCorrection._SCAN_FINE_POINTS)
+            coarse = np.arange(1.0, LambdaCorrection._SCAN_REACH, LambdaCorrection._SCAN_STEP)
+            previous = lower
+            for trial in lower + np.concatenate([fine, coarse]):
+                if residual(trial) < 0.0:
+                    return float(opt.brentq(residual, previous, trial, xtol=LambdaCorrection._BRACKET_XTOL)), False
+                previous = trial
 
-        if lambda_previous is not None and lower < lambda_previous < upper:
-            if residual(lambda_previous) > 0.0:
-                lower = lambda_previous
-            else:
-                upper = lambda_previous
-
-        if np.isinf(upper):
-            upper = max(lower, lambda_lo + LambdaCorrection._BRACKET_DELTA)
-            for _ in range(LambdaCorrection._MAX_BRACKET_DOUBLINGS):
-                if residual(upper) < 0.0:
-                    break
-                upper = lambda_lo + 2.0 * (upper - lambda_lo)
-            else:
-                # no sign change within reach of the doublings: the no-root fallback below decides
-                config.logger.warning("Lambda correction could not bracket the sum-rule root inside the branch.")
-                upper = lower
-        elif residual(upper) >= 0.0:
-            scan = np.linspace(lower, upper, LambdaCorrection._BRACKET_SCAN_POINTS)
-            upper = next((trial for trial in scan if residual(trial) < 0.0), lower)
-
-        if upper <= lower or residual(lower) <= 0.0:
-            has_genuine_previous = lambda_previous is not None and branch_lower < lambda_previous < branch_upper
-            if has_genuine_previous:
-                fallback, which = lambda_previous, f"the previous iteration's lambda {lambda_previous:.6f}"
-            elif branch_lower < 0.0 < branch_upper:
-                fallback, which = 0.0, "zero (no correction)"
-            elif np.isinf(branch_upper):
-                fallback, which = lambda_lo + LambdaCorrection._BRACKET_DELTA, "the lower end plus delta"
-            else:
-                fallback, which = 0.5 * (branch_lower + branch_upper), "the branch midpoint"
-            config.logger.warning(
-                f"Lambda correction found no sum-rule root on the branch ({lambda_lo:.6f}, {lambda_hi:.6f}); "
-                f"keeping {which}."
-            )
-            return fallback, True
-
-        return float(opt.brentq(residual, lower, upper, xtol=LambdaCorrection._BRACKET_XTOL)), False
-
-    @staticmethod
-    def _warm_start_suffix(lambda_previous: dict | None, channel: SpinChannel) -> str:
-        r"""
-        Returns the log line's suffix naming the warm start the bracketed search was seeded with, or an empty string
-        when the Newton search ran.
-
-        :param lambda_previous: The per-iteration :math:`\lambda` of each corrected channel, keyed by the channel
-            value, or ``None`` for the one-shot correction.
-        :param channel: Spin channel of the object (see :class:`SpinChannel`).
-        :return: The suffix appended to the determined-lambda log line.
-        """
-        if lambda_previous is None:
-            return ""
-        previous = lambda_previous.get(channel.value)
-        start = "none" if previous is None else f"{previous:.6f}"
-        return f" (bounded, warm start from {start})"
+        if lambda_previous is not None and lambda_previous > lower:
+            fallback, which = lambda_previous, f"the previous iteration's lambda {lambda_previous:.6f}"
+        elif lower < 0.0:
+            fallback, which = 0.0, "zero (no correction)"
+        else:
+            fallback, which = lambda_lo + LambdaCorrection._BRACKET_DELTA, "the lower end plus delta"
+        config.logger.warning(
+            f"Lambda correction found no sum-rule root above the static bound {lambda_lo:.6f}; keeping {which}."
+        )
+        return fallback, True
 
     @staticmethod
     def perform_single(
@@ -248,9 +190,9 @@ class LambdaCorrection:
         :param chi_r: Physical (single-band) susceptibility in the irreducible BZ.
         :param chi_r_loc_sum: Target local susceptibility sum (already divided by :math:`\beta`).
         :param lambda_previous: The per-iteration :math:`\lambda` of each corrected channel, keyed by the channel
-            value: when given, :meth:`find_lambda_bounded` runs warm-started with this channel's entry and the
-            determined :math:`\lambda` is written back into the dict only when it is a genuine sum-rule root, so a
-            fallback value never persists into the next iteration's warm start; ``None`` runs :meth:`find_lambda`.
+            value: when given, :meth:`find_lambda_bounded` runs with this channel's entry as its no-root fallback and
+            the determined :math:`\lambda` is written back into the dict only when it is a genuine sum-rule root, so a
+            fallback value never becomes a later iteration's fallback; ``None`` runs :meth:`find_lambda`.
         :return: A tuple of (i) the corrected susceptibility in the irreducible BZ and half bosonic frequency
             range, and (ii) the determined :math:`\lambda`.
         """
@@ -300,14 +242,13 @@ class LambdaCorrection:
                 chi_phys_q_r.channel,
                 num_vn_dimensions=0,
             ).to_full_niw_range_by_conjugation()
-            suffix = LambdaCorrection._warm_start_suffix(lambda_previous, chi_phys_q_r.channel)
             chi_phys_q_r, lambda_r = LambdaCorrection.perform_single(
                 chi_phys_q_r, chi_r_loc.mat.sum() / config.sys.beta, lambda_previous
             )
             chi_r_loc.free()
             logger.info(
                 f"Lambda correction for the {chi_phys_q_r.channel.value} channel applied with lambda = "
-                f"{lambda_r:.6f}{suffix}."
+                f"{lambda_r:.6f}."
             )
 
             if not quiet:
@@ -343,11 +284,10 @@ class LambdaCorrection:
         chi_magn_loc_sum = (chi_dens_loc.mat + chi_magn_loc.mat).sum() - 1 / config.lattice.k_grid.nk_tot * (
             config.lattice.k_grid.irrk_count[:, None, None, None, None, None] * chi_phys_q_dens.mat
         ).sum()
-        suffix = LambdaCorrection._warm_start_suffix(lambda_previous, chi_phys_q_r.channel)
         chi_phys_q_r, lambda_r = LambdaCorrection.perform_single(
             chi_phys_q_r, chi_magn_loc_sum / config.sys.beta, lambda_previous
         )
-        logger.info(f"Lambda correction 'sp' applied. Lambda for magn channel is: {lambda_r:.6f}{suffix}.")
+        logger.info(f"Lambda correction 'sp' applied. Lambda for magn channel is: {lambda_r:.6f}.")
 
         if not quiet:
             with open(os.path.join(config.output.output_path, f"lambda_{config.lambda_correction.type}.txt"), "a") as f:
@@ -399,45 +339,35 @@ class MultiOrbitalLambdaCorrection:
     # (~1e-7), a tighter target would not converge on single-precision susceptibilities and only spuriously warn
     _MAXITER = 100  # maximum number of Newton iterations before giving up
     _MAX_LINE_SEARCH = 40  # maximum step halvings in the damped line search
-    _GAP_TOL = 1e-6  # static-gap floor min_q lambda_min(Herm(chi^-1 + Lambda)); set above the complex64 input
-    # noise (~1e-7): a smaller gap is unresolvable given the single-precision susceptibility feeding the calibration
+    _GAP_TOL = 1e-6  # floor of |eigenvalue| of Herm(chi^-1 + Lambda) on the static slice; set above the complex64
+    # input noise (~1e-7): a smaller one is unresolvable given the single-precision susceptibility feeding the calibration
     _MAX_START_DOUBLINGS = 40  # doublings of the start offset above the feasibility bound before giving up
+    _ARC_STEP = 0.1  # first pseudo-arclength step, in units of the median static eigenvalue magnitude at zero mass;
+    # steps double after an accepted one, up to one unit
+    _ARC_MIN_STEP = 1e-4  # smallest arclength step, same units, before an orientation is given up
+    _ARC_STEPS = 40  # arclength steps per orientation before it is given up
+    _ARC_CORRECTIONS = 4  # Newton corrections per arclength step; a step that needs more is halved
+    _ARC_TOL = 1e-3  # corrector tolerance relative to the residual at zero mass (the final root gets _EPS)
     _OCC_DEGENERACY_TOL = 1e-2  # occupation splits below this count as degenerate: above the DMFT QMC noise
     # (1e-4 .. 1e-3), far below crystal-field splits; the 1/(iw)^2 moment shift scales with the split squared
 
     @staticmethod
-    def get_lambda_start_matrix(chi_inv_static: np.ndarray) -> float:
+    def _static_spectrum(chi_inv_static: np.ndarray, lambda_mat: np.ndarray | float = 0.0) -> np.ndarray:
         r"""
-        Returns the scalar feasibility bound for :math:`\Lambda`: the smallest shift
-        :math:`-\min_{\mathbf{q}}\lambda_{\min}(\mathrm{Herm}((\chi^{(\mathbf{q},\omega=0)}_{r})^{-1}))` at which
-        :math:`\mathrm{Herm}((\chi^{(\mathbf{q},\omega=0)}_{r})^{-1}) + \lambda\mathbb{1}` first becomes positive
-        definite. The matrix generalization of :meth:`LambdaCorrection.get_lambda_start`.
+        Returns the eigenvalues of :math:`\mathrm{Herm}((\chi^{(\mathbf{q},\omega=0)}_{r})^{-1} + \Lambda)` per momentum,
+        whose signs decide where the corrected susceptibility is well defined. Only the STATIC (:math:`\omega=0`) blocks
+        enter: the domain constraint binds at :math:`\omega=0` (:math:`\mathrm{Herm}(\chi^{-1})` grows like
+        :math:`\omega^2`), while the high-frequency ladder tails, where :math:`\chi` is small and its inverse blows up,
+        are not genuine poles of the collective mode and must not constrain the mass. Minus its smallest value at zero
+        mass is the feasibility bound, the smallest identity shift that makes every static block positive definite (the
+        matrix generalization of :meth:`LambdaCorrection.get_lambda_start`).
 
-        Only the STATIC (:math:`\omega=0`) blocks are passed: the domain constraint binds at :math:`\omega=0`
-        (:math:`\mathrm{Herm}(\chi^{-1})` grows like :math:`\omega^2`), while the high-frequency ladder tails, where
-        :math:`\chi` is small and its inverse blows up, are not genuine poles of the collective mode and must not set
-        the bound.
-
-        :param chi_inv_static: Inverse compound susceptibility at :math:`\omega=0`, shape ``[nq, no^2, no^2]``.
-        :return: The lower-bound shift (Newton starts just above it).
-        """
-        herm = 0.5 * (chi_inv_static + np.conj(np.swapaxes(chi_inv_static, -1, -2)))
-        return float(-np.linalg.eigvalsh(herm).min())
-
-    @staticmethod
-    def _static_gap(chi_inv_static: np.ndarray, lambda_mat: np.ndarray) -> float:
-        r"""
-        Returns :math:`\min_{\mathbf{q}}\lambda_{\min}(\mathrm{Herm}((\chi^{(\mathbf{q},\omega=0)}_{r})^{-1} +
-        \Lambda))` over the static blocks - strictly positive iff :math:`\Lambda` lies in the domain where the corrected
-        susceptibility is well defined at the binding (:math:`\omega=0`) frequency.
-
-        :param chi_inv_static: Inverse compound susceptibility at :math:`\omega=0`, shape ``[nq, no^2, no^2]``.
-        :param lambda_mat: The mass matrix :math:`\Lambda`, shape ``[no^2, no^2]``.
-        :return: The smallest eigenvalue of the shifted Hermitian static inverse over all momenta.
+        :param chi_inv_static: Inverse compound susceptibility at :math:`\omega=0`, shape ``[nq, n, n]``.
+        :param lambda_mat: The mass matrix :math:`\Lambda`, shape ``[n, n]`` (zero by default).
+        :return: The eigenvalues per momentum in ascending order, shape ``[nq, n]``.
         """
         shifted = chi_inv_static + lambda_mat
-        herm = 0.5 * (shifted + np.conj(np.swapaxes(shifted, -1, -2)))
-        return float(np.linalg.eigvalsh(herm).min())
+        return np.linalg.eigvalsh(0.5 * (shifted + np.conj(np.swapaxes(shifted, -1, -2))))
 
     @staticmethod
     def _expand_compound_slice_to_full_bz(slice_irr: np.ndarray, q_grid) -> np.ndarray:
@@ -630,79 +560,188 @@ class MultiOrbitalLambdaCorrection:
         return hermitian @ vh[rank:].conj().T
 
     @staticmethod
-    def _residual(chi_qw: np.ndarray, lambda_mat: np.ndarray, s_r: np.ndarray, beta: float, nk_tot: int, q_grid=None):
-        r"""
-        Returns the Hermitian sum-rule residual :math:`G(\Lambda) = (\beta n_{\mathbf{q}})^{-1}\sum_{\mathrm{q}}
-        (\chi^{\mathrm{q}}_{r}{}^{-1} + \Lambda)^{-1} - S_r` (Hermitian part), with the corrected susceptibility
-        evaluated in resolvent form :math:`(\mathbb{1} + \chi^{\mathrm{q}}_{r}\Lambda)^{-1}\chi^{\mathrm{q}}_{r}` so
-        :math:`\chi^{-1}` is never formed. Bosonic frequencies are looped so the transients never exceed a single
-        frequency slice; when ``q_grid`` is given the cached susceptibility lives on the irreducible wedge and each
-        slice is expanded to the full BZ on the fly.
-
-        :param chi_qw: Compound susceptibility, shape ``[nq, nw, no^2, no^2]`` over the full BZ, or over the
-            irreducible wedge when ``q_grid`` is given.
-        :param lambda_mat: Current mass matrix :math:`\Lambda`, shape ``[no^2, no^2]``.
-        :param s_r: Local (AIM) sum-rule target :math:`S_r`, shape ``[no^2, no^2]``.
-        :param beta: Inverse temperature :math:`\beta`.
-        :param nk_tot: Number of full-BZ momenta :math:`n_{\mathbf{q}}`.
-        :param q_grid: The momentum grid for the per-slice full-BZ expansion (``None`` for a full-BZ input).
-        :return: The residual matrix ``G`` (complex Hermitian), shape ``[no^2, no^2]``.
+    def _first_row(comm, n_local: int) -> int:
         """
-        no2 = lambda_mat.shape[0]
-        identity = np.eye(no2)
-        g_sum = np.zeros((no2, no2), dtype=np.complex128)
-        for w in range(chi_qw.shape[1]):
-            chi_w = chi_qw[:, w]
-            if q_grid is not None:
-                chi_w = MultiOrbitalLambdaCorrection._expand_compound_slice_to_full_bz(chi_w, q_grid)
-            g_sum += (np.linalg.inv(identity + chi_w @ lambda_mat) @ chi_w).sum(axis=0)
-        g = g_sum / (beta * nk_tot) - s_r
-        return 0.5 * (g + np.conj(g.T))
+        Returns the first wedge momentum of this rank's share when the momenta are spread over the ranks of ``comm`` in
+        contiguous runs in rank order (collective), ``0`` without ``comm``.
+
+        :param comm: The MPI communicator, or ``None``.
+        :param n_local: Number of momenta this rank holds.
+        :return: The index of this rank's first momentum in the wedge.
+        """
+        return int(sum(comm.allgather(n_local)[: comm.rank])) if comm is not None and comm.size > 1 else 0
+
+    @staticmethod
+    def _momentum_star(q_grid, nq: int, start: int = 0) -> list[tuple]:
+        r"""
+        Returns the full-BZ momentum sum of a wedge-resident compound quantity as a sum over the orbital
+        transformation groups of the grid (:meth:`~dgamore.brillouin_zone.KGrid.auto_orbital_groups`): one entry
+        ``(A, conj, irr, weight)`` per group. The group's full-BZ momenta carry :math:`A\,\chi^{[*]}_{\mathrm{irr}}
+        A^\dagger` (:meth:`_expand_compound_slice_to_full_bz`), with :math:`A = U \otimes U^*` the compound rotation of
+        the group's orbital unitary (``None`` for the identity) and ``conj`` its anti-unitary flag; ``irr`` lists the
+        distinct wedge momenta they map to and ``weight`` how many map to each. Named symmetries rotate no orbitals and
+        give one identity group. Without ``q_grid`` the ``nq`` momenta are the full BZ themselves. With ``start`` the
+        quantity holds only the ``nq`` wedge momenta from ``start`` on (a rank's share): every group keeps the momenta
+        of that run, counted from its start, and possibly none.
+
+        :param q_grid: The momentum grid of the wedge (``None`` for a full-BZ quantity).
+        :param nq: Number of momenta of the quantity.
+        :param start: The first wedge momentum the quantity holds.
+        :return: The groups as ``(A, conj, irr, weight)`` tuples.
+        """
+        if q_grid is None:
+            return [(None, False, np.arange(nq), np.ones(nq))]
+        reps = q_grid.irrk_inv.ravel()
+        if q_grid.is_auto:
+            from dgamore import symmetry_reduction
+
+            us, _ = q_grid._auto_us_and_sigmas(np.complex128, 4)  # the sign enters squared
+            conjs = q_grid._auto_conjs.reshape(-1)
+            groups = []
+            for idx in q_grid.auto_orbital_groups(np.complex128, 4):
+                u, conj = us[idx[0]], bool(conjs[idx[0]])
+                unchanged = symmetry_reduction.leaves_unchanged(u, 1.0, False)
+                groups.append((None if unchanged else np.kron(u, u.conj()), conj, idx))
+        else:
+            groups = [(None, False, np.arange(reps.size))]
+        star = []
+        for a, conj, idx in groups:
+            irr, weight = np.unique(reps[idx], return_counts=True)
+            kept = (irr >= start) & (irr < start + nq)
+            star.append((a, conj, irr[kept] - start, weight[kept].astype(float)))
+        return star
 
     @staticmethod
     def residual_and_jacobian(
-        chi_qw: np.ndarray, lambda_mat: np.ndarray, s_r: np.ndarray, beta: float, nk_tot: int, q_grid=None
+        chi_qw: np.ndarray,
+        lambda_mat: np.ndarray,
+        s_r: np.ndarray,
+        beta: float,
+        nk_tot: int,
+        star: list | None = None,
+        jacobian: bool = True,
+        half_range: bool = False,
+        comm=None,
     ):
         r"""
-        Returns the sum-rule residual and its closed-form Newton Jacobian. With the compound
-        :math:`n_{\mathrm{o}}^2\times n_{\mathrm{o}}^2` object :math:`\chi^{\Lambda,\mathrm{q}} =
-        (\chi^{\mathrm{q}}{}^{-1} + \Lambda)^{-1}`, evaluated in resolvent form :math:`(\mathbb{1} +
-        \chi^{\mathrm{q}}\Lambda)^{-1}\chi^{\mathrm{q}}` (so :math:`\chi^{-1}` is never formed), and
-        :math:`\delta\chi^{\Lambda,\mathrm{q}} = -\chi^{\Lambda,\mathrm{q}}\,\delta\Lambda\,\chi^{\Lambda,\mathrm{q}}`,
+        Returns the Hermitian sum-rule residual :math:`G(\Lambda) = \mathrm{Herm}\big((\beta n_{\mathbf{q}})^{-1}
+        \sum_{\mathrm{q}} \chi^{\Lambda,\mathrm{q}} - S_r\big)` and its closed-form Newton Jacobian. With the compound
+        object :math:`\chi^{\Lambda,\mathrm{q}} = (\chi^{\mathrm{q}}{}^{-1} + \Lambda)^{-1}`, evaluated in resolvent form
+        :math:`(\mathbb{1} + \chi^{\mathrm{q}}\Lambda)^{-1}\chi^{\mathrm{q}}` (so :math:`\chi^{-1}` is never formed),
+        and :math:`\delta\chi^{\Lambda,\mathrm{q}} = -\chi^{\Lambda,\mathrm{q}}\,\delta\Lambda\,\chi^{\Lambda,\mathrm{q}}`,
 
         .. math::
             (J)_{1234} = \frac{\partial G_{12}}{\partial \Lambda_{34}}
                        = -\frac{1}{\beta n_{\mathbf{q}}}\sum_{\mathrm{q}} \chi^{\Lambda,\mathrm{q}}_{13}\,
                        \chi^{\Lambda,\mathrm{q}}_{42}.
 
-        The bosonic-frequency loop bounds the transients to a single frequency slice; when ``q_grid`` is given the
-        cached susceptibility lives on the irreducible wedge and each slice is expanded to the full BZ on the fly.
+        The momentum sum runs over the groups of ``star`` (:meth:`_momentum_star`). A group's momenta carry
+        :math:`\chi = A\,\chi_{\mathrm{irr}}^{[*]} A^\dagger`, so their corrected susceptibility is :math:`A f A^\dagger`
+        with :math:`f = (\mathbb{1} + \chi_{\mathrm{irr}}^{[*]} \Lambda_A)^{-1} \chi_{\mathrm{irr}}^{[*]}` and the
+        rotated mass :math:`\Lambda_A = A^\dagger \Lambda A`: only wedge blocks are inverted, once per distinct rotated
+        mass (once for a mass invariant under the group), and only the per-group sums are rotated, exact for any mass.
+        The Jacobian sum :math:`\sum f_{13} f_{42}` is a complex symmetric matrix over the pairs (13) and (42), built as
+        one rank-k update per slice and group. The bosonic-frequency loop bounds the transients to one slice.
 
-        :param chi_qw: Compound susceptibility, shape ``[nq, nw, no^2, no^2]`` over the full BZ, or over the
-            irreducible wedge when ``q_grid`` is given.
-        :param lambda_mat: Current mass matrix :math:`\Lambda`, shape ``[no^2, no^2]``.
-        :param s_r: Local (AIM) sum-rule target :math:`S_r`, shape ``[no^2, no^2]``.
+        With ``half_range`` the stack holds only :math:`\omega \geq 0` (static slice first), and every
+        :math:`\omega > 0` slice stands for its partner :math:`\chi(-\omega) = \chi(\omega)^\dagger` too (the
+        completion of :meth:`~dgamore.local_four_point.LocalFourPoint.to_full_niw_range_by_conjugation`). For a
+        Hermitian mass the partner's corrected susceptibility is :math:`f^\dagger`, so the residual and Jacobian of the
+        full range follow from the half at half the cost.
+
+        :param chi_qw: Compound susceptibility, shape ``[nq, nw, np, np]``, on the momenta of ``star``, cut to the pairs
+            the mass lives on (the block of :math:`(\chi^{-1} + \Lambda)^{-1}` on them is
+            :math:`(\chi_{PP}^{-1} + \Lambda_{PP})^{-1}`).
+        :param lambda_mat: Current mass matrix :math:`\Lambda` (``[np, np]``); Hermitian with ``half_range``.
+        :param s_r: Local (AIM) sum-rule target :math:`S_r`, on the pairs.
         :param beta: Inverse temperature :math:`\beta`.
         :param nk_tot: Number of full-BZ momenta :math:`n_{\mathbf{q}}`.
-        :param q_grid: The momentum grid for the per-slice full-BZ expansion (``None`` for a full-BZ input).
-        :return: A tuple ``(G, J)`` of the complex Hermitian residual (``[no^2, no^2]``) and the complex Jacobian
-            tensor (``[no^2, no^2, no^2, no^2]``).
+        :param star: The momentum groups of :meth:`_momentum_star`, with rotations on the pairs (``None``: the
+            momenta of ``chi_qw`` are the full BZ).
+        :param jacobian: Whether to form the Jacobian.
+        :param half_range: Whether ``chi_qw`` holds only :math:`\omega \geq 0` (static slice first), its negative
+            frequencies being the Hermitian conjugates.
+        :param comm: The MPI communicator when the momenta are spread over its ranks (``chi_qw`` and ``star`` hold the
+            rank's share, see :meth:`_momentum_star`): collective, the sums are reduced over the ranks; ``None`` on one
+            process.
+        :return: A tuple ``(G, J)`` of the complex Hermitian residual (``[np, np]``) and the complex Jacobian tensor
+            (``[np, np, np, np]``), ``None`` without ``jacobian``; ``(None, None)`` on the ranks other than 0 of
+            ``comm``.
         """
-        no2 = lambda_mat.shape[0]
-        identity = np.eye(no2)
+        cls = MultiOrbitalLambdaCorrection
+        star = cls._momentum_star(None, chi_qw.shape[0]) if star is None else star
+        n = lambda_mat.shape[0]
+        # groups whose rotated masses agree (to rounding) share one evaluation on the union of their wedge momenta
+        tol = 1e-12 * max(1.0, float(np.abs(lambda_mat).max()))
+        masses, members = [], []
+        for i, (a, conj, _, _) in enumerate(star):
+            lam = lambda_mat if a is None else a.conj().T @ lambda_mat @ a
+            lam = lam.conj() if conj else lam
+            known = next((c for c, other in enumerate(masses) if np.abs(other - lam).max() <= tol), None)
+            if known is None:
+                masses.append(lam)
+                members.append([i])
+            else:
+                members[known].append(i)
+        momenta = [np.unique(np.concatenate([star[i][2] for i in group])) for group in members]
+        rows = {i: np.searchsorted(momenta[c], star[i][2]) for c, group in enumerate(members) for i in group}
+        roots = [np.sqrt(weight) for *_, weight in star]
+
+        g_parts = [np.zeros((n, n), dtype=np.complex128) for _ in star]
+        # upper triangles of the complex symmetric sums of f_13 f_42 in the layout [(13), (42)]
+        p_parts = [np.zeros((n * n, n * n), dtype=np.complex128) for _ in star] if jacobian else None
+
+        def accumulate(slices) -> None:
+            for w in slices:
+                for lam, group, qs in zip(masses, members, momenta):
+                    if qs.size == 0:
+                        continue  # a rank's share can miss a group
+                    f_all = cls.apply_lambda_matrix(chi_qw[qs, w], lam)
+                    for i in group:
+                        f = f_all[rows[i]]
+                        flat = (f.conj() if star[i][1] else f).reshape(-1, n * n)
+                        g_parts[i] += (star[i][3] @ flat).reshape(n, n)
+                        if jacobian:
+                            p_parts[i] += zsyrk(1.0, (flat * roots[i][:, None]).T)
+
+        def symmetric(upper: np.ndarray) -> np.ndarray:
+            return upper + np.triu(upper, 1).T
+
+        if half_range:
+            accumulate(range(1, chi_qw.shape[1]))
+            for i in range(len(star)):
+                # the partner slices carry f^dagger: (f^dagger)_13 (f^dagger)_42 = (f_31 f_24)^*
+                g_parts[i] += g_parts[i].conj().T
+                if jacobian:
+                    p = symmetric(p_parts[i]).reshape(n, n, n, n)
+                    p_parts[i] = np.triu((p + p.transpose(1, 0, 3, 2).conj()).reshape(n * n, n * n))
+            accumulate([0])
+        else:
+            accumulate(range(chi_qw.shape[1]))
+
+        g_sum = np.zeros((n, n), dtype=np.complex128)
+        jac = np.zeros((n * n, n * n), dtype=np.complex128) if jacobian else None
+        for i, (a, *_) in enumerate(star):
+            g_sum += g_parts[i] if a is None else a @ g_parts[i] @ a.conj().T
+            if jacobian:
+                p = symmetric(p_parts[i])
+                # (A f A^+)_13 (A f A^+)_42 rotates the summed f_13 f_42 with A (x) A^* on the pairs (13) and (42)
+                rotation = None if a is None else np.kron(a, a.conj())
+                jac += p if a is None else rotation @ p @ rotation.T
+        if comm is not None and comm.size > 1:
+            local = np.concatenate([g_sum.ravel(), jac.ravel()]) if jacobian else g_sum.ravel()
+            total = np.empty_like(local)
+            comm.Allreduce(local, total)
+            if comm.rank != 0:
+                return None, None
+            g_sum = total[: n * n].reshape(n, n)
+            jac = total[n * n :].reshape(n * n, n * n) if jacobian else None
         factor = 1.0 / (beta * nk_tot)
-        g_sum = np.zeros((no2, no2), dtype=np.complex128)
-        jac = np.zeros((no2, no2, no2, no2), dtype=np.complex128)
-        for w in range(chi_qw.shape[1]):
-            chi_w = chi_qw[:, w]
-            if q_grid is not None:
-                chi_w = MultiOrbitalLambdaCorrection._expand_compound_slice_to_full_bz(chi_w, q_grid)
-            chi_lam = np.linalg.inv(identity + chi_w @ lambda_mat) @ chi_w
-            g_sum += chi_lam.sum(axis=0)
-            jac += np.einsum("qac,qdb->abcd", chi_lam, chi_lam, optimize=True)
         g = g_sum * factor - s_r
         g = 0.5 * (g + np.conj(g.T))
-        jac *= -factor
+        if jacobian:
+            # accumulated in the layout [(13), (42)]
+            jac = -factor * jac.reshape(n, n, n, n).transpose(0, 3, 1, 2)
         return g, jac
 
     @staticmethod
@@ -718,146 +757,332 @@ class MultiOrbitalLambdaCorrection:
         atoms: list[int] | np.ndarray | None = None,
         transforms: Sequence[np.ndarray] = (),
         tail: np.ndarray | None = None,
+        positive: bool = True,
+        warm: dict | None = None,
+        half_range: bool = False,
+        comm=None,
     ) -> np.ndarray:
         r"""
-        Solves the matrix sum rule :math:`G(\Lambda_r) = 0` for the mass :math:`\Lambda_r` by a damped Newton iteration
-        on the allowed masses (:meth:`_allowed_basis`): Hermitian, equal to their exchange, on-site (the compound
-        entries :math:`(12),(43)` whose four orbitals sit on one atom), invariant under the site-group ``transforms``
-        and, with ``tail``, free of the inter-orbital entries that would change the :math:`1/(i\omega)^2` moment. The
-        Newton system :math:`H\,\delta\lambda = -g` is the Jacobian and residual projected onto that basis
-        (real coordinates under :math:`\mathrm{Re}\,\mathrm{tr}(A^\dagger B)`), so the solve matches the components
-        of the sum rule the allowed masses reach: unknowns and equations span the same space. Each step is
-        line-searched to keep the static gap positive (feasibility) and to decrease the projected residual. The gap
-        is taken on the inverse of the on-site slice of the susceptibility, :math:`\chi_{RR}^{-1}` over the pairs
-        :math:`(12)` whose two orbitals sit on one atom: the interaction contracts only those pairs, and the on-site
-        block of :math:`(\chi^{-1} + \Lambda)^{-1}` is :math:`(\chi_{RR}^{-1} + \Lambda_{RR})^{-1}`, so a soft mode
-        leaking into the pairs between atoms, which no mass reaches and nothing reads, does not block the solve. Starts
-        from :math:`(\lambda_{\mathrm{start}} + \delta)` times the projection of the on-site identity onto the
-        allowed masses, with :math:`\lambda_{\mathrm{start}}` the feasibility bound of a full identity shift. All
-        sum-rule evaluations use the resolvent form :math:`(\mathbb{1} + \chi\Lambda)^{-1}\chi`, so the only
-        inversion of the susceptibility itself is the single static slice the feasibility/gap machinery needs. When
-        ``q_grid`` is given, ``chi_qw`` holds only the irreducible wedge and every sum-rule evaluation expands the
-        slices to the full BZ on the fly (:meth:`_expand_compound_slice_to_full_bz`) - same result, ``nq/nq_irr``
-        times less resident memory. On convergence the on-site residual left outside the allowed masses (the entries
-        the tail constraint excludes, and any symmetry breaking of the susceptibility or the target) is logged. When the
-        start is infeasible its offset above the feasibility bound is doubled until the static gap opens. Before the
-        iteration the feasibility bound and the smallest and largest number of negative eigenvalues of the static
-        on-site susceptibility over the momenta are logged. A mass is returned only at a root: an iteration that ends
-        without one (out of steps, or pinned to the feasibility boundary with no admissible step left) raises, as
-        happens when an eigenvalue of the static on-site susceptibility passes through zero between momenta, where
-        :math:`\chi_{RR}^{-1}` is unbounded and the feasibility bound follows the momentum grid.
+        Solves the matrix sum rule :math:`G(\Lambda_r) = 0` for the mass :math:`\Lambda_r` on the allowed masses
+        (:meth:`_allowed_basis`): Hermitian, equal to their exchange, on-site (the compound entries :math:`(12),(43)`
+        whose four orbitals sit on one atom), invariant under the site-group ``transforms`` and, with ``tail``, free of
+        the inter-orbital entries that would change the :math:`1/(i\omega)^2` moment. The Newton system
+        :math:`H\,\delta\lambda = -g` is the Jacobian and residual projected onto that basis (real coordinates under
+        :math:`\mathrm{Re}\,\mathrm{tr}(A^\dagger B)`), so the solve matches the components of the sum rule the allowed
+        masses reach: unknowns and equations span the same space.
+
+        Every step keeps the static inertia of the start: at every momentum the number of negative eigenvalues of
+        :math:`\mathrm{Herm}(\chi_{RR}^{-1} + \Lambda)` stays that of the start and none comes closer to zero than
+        :data:`_GAP_TOL` (:meth:`_static_spectrum`), so the mass moves no static pole of the corrected susceptibility.
+        The spectrum is taken on the inverse of the on-site slice :math:`\chi_{RR}` over those pairs, since the on-site
+        block of :math:`(\chi^{-1} + \Lambda)^{-1}` is :math:`(\chi_{RR}^{-1} + \Lambda_{RR})^{-1}`: a soft mode leaking
+        into the pairs between atoms, which no mass reaches and nothing reads, does not block the solve.
+
+        With ``positive`` the start is :math:`(\lambda_{\mathrm{start}} + \delta)` times the projection of the on-site
+        identity onto the allowed masses, with :math:`\lambda_{\mathrm{start}}` the feasibility bound of a full identity
+        shift, its offset doubled until the static blocks are positive definite. The kept inertia is then the open
+        static gap, where the sum rule is monotone in the mass (one root): a damped Newton iteration from the start,
+        line-searched to stay admissible and to decrease the projected residual, finds it. Without ``positive`` the
+        start is zero mass, and the static inertia of the uncorrected susceptibility is kept also where it has
+        negative eigenvalues (a static pole the ladder has crossed). There the sum rule need not be monotone and a
+        Newton iteration from zero can stall at a fold, so the root is continued from zero mass along the target
+        homotopy :math:`G(\Lambda) = (1 - t)\, G(0)` from :math:`t = 0` to :math:`t = 1` by pseudo-arclength
+        continuation, which passes folds in :math:`t`: first in the orientation along which :math:`t` grows, then in
+        the opposite one. An orientation ends at its crossing of :math:`t = 1`, refined there by the damped Newton
+        iteration, or when :math:`t` falls back below zero after having passed it, when its step falls below
+        :data:`_ARC_MIN_STEP` or after :data:`_ARC_STEPS` steps. The arclength steps are measured in units of the
+        median static eigenvalue magnitude at zero mass.
+
+        All sum-rule evaluations use the resolvent form :math:`(\mathbb{1} + \chi\Lambda)^{-1}\chi`, so the only
+        inversion of the susceptibility itself is the single static slice the inertia machinery needs. When ``q_grid``
+        is given, ``chi_qw`` holds only the irreducible wedge, and every evaluation sums the full BZ group by group on
+        the wedge blocks (:meth:`residual_and_jacobian`, :meth:`_momentum_star`). The blocks are cut once to the on-site
+        pairs of all atoms together, the only ones the mass populates, unless a symmetry rotation mixes them with the
+        pairs between atoms. With ``half_range`` the evaluations sum only :math:`\omega \geq 0` and take the negative
+        frequencies as the Hermitian conjugates. With ``comm`` the momenta are spread over its ranks, each holding a
+        contiguous run of the wedge in rank order: rank 0 gathers the static slice and runs the iteration, while the
+        other ranks evaluate their share of every sum (:meth:`residual_and_jacobian`) and return rank 0's mass, or
+        raise with its error.
+
+        With ``warm`` (a self-consistency cycle's state of this channel, holding the previous root) a later solve
+        starts from the previous root only where that provably lands on the root of the cold start: where the kept
+        inertia is positive definite the root is unique (see above), so a damped Newton iteration from the previous
+        mass finds it when that mass is admissible, else the cold start runs. With indefinite kept inertia the roots
+        are not unique and the continuation from zero mass always runs.
+
+        On convergence the on-site residual left outside the allowed masses (the entries the tail constraint excludes,
+        and any symmetry breaking of the susceptibility or the target) and the number of sum-rule evaluations are
+        logged. Before the iteration the
+        feasibility bound and the smallest and largest number of negative eigenvalues of the static on-site
+        susceptibility over the momenta are logged. A mass is returned only at a root: an iteration that ends without
+        one raises, as happens with ``positive`` when an eigenvalue of the static on-site susceptibility passes through
+        zero between momenta, where :math:`\chi_{RR}^{-1}` is unbounded and the feasibility bound follows the momentum
+        grid.
 
         :param chi_qw: Compound susceptibility, shape ``[nq, nw, no^2, no^2]`` (complex128) over the full BZ, or
             over the irreducible wedge when ``q_grid`` is given.
         :param s_r: Local (AIM) sum-rule target :math:`S_r`, shape ``[no^2, no^2]``.
         :param beta: Inverse temperature :math:`\beta`.
         :param nk_tot: Number of full-BZ momenta :math:`n_{\mathbf{q}}`.
-        :param delta: Offset of the initial guess above the feasibility bound (default :data:`_DELTA`).
+        :param delta: Offset of the ``positive`` start above the feasibility bound (default :data:`_DELTA`).
         :param eps: Convergence tolerance on the norm of the projected residual (default :data:`_EPS`).
-        :param maxiter: Maximum number of Newton iterations (default :data:`_MAXITER`).
+        :param maxiter: Maximum number of damped Newton iterations (default :data:`_MAXITER`).
         :param q_grid: The momentum grid for the per-slice full-BZ expansion (``None`` for a full-BZ input).
         :param atoms: The atom of every orbital, e.g. ``[0, 0, 1, 1]`` for two two-orbital atoms (``None`` puts every
             orbital on one atom).
         :param transforms: Orbital unitaries of the site group the mass must be invariant under.
         :param tail: The high-frequency coefficient :math:`C` of the susceptibility; ``None`` drops the constraint
             :math:`C\Lambda C = 0`.
+        :param positive: Whether the mass must make the static on-site blocks positive definite (start above the
+            feasibility bound); otherwise it keeps their inertia at zero mass (start at zero, continuation).
+        :param warm: The previous solve's state of this channel within one self-consistency cycle, ``{}`` before the
+            first; ``None`` solves cold.
+        :param half_range: Whether ``chi_qw`` holds only :math:`\omega \geq 0` (static slice first), its negative
+            frequencies being the Hermitian conjugates (see :meth:`residual_and_jacobian`); otherwise the full range
+            with the static slice in the middle.
+        :param comm: The MPI communicator when the momenta are spread over its ranks (collective); ``None`` on one
+            process.
         :return: The converged mass matrix :math:`\Lambda_r`, shape ``[no^2, no^2]``, complex Hermitian.
-        :raises ValueError: If the start leaves the static gap non-positive, i.e. a static pole in a sector no allowed
-            mass lifts (a crystal-field-split (polarized) inter-orbital sector with ``tail``).
-        :raises RuntimeError: If the Newton iteration ends without a sum-rule root.
+        :raises ValueError: If the start is not admissible: with ``positive`` a static pole that no allowed mass lifts
+            (a crystal-field-split (polarized) inter-orbital sector with ``tail``), without it a static eigenvalue
+            within :data:`_GAP_TOL` of zero at zero mass.
+        :raises RuntimeError: If no sum-rule root is reached.
         """
-        delta = MultiOrbitalLambdaCorrection._DELTA if delta is None else delta
-        eps = MultiOrbitalLambdaCorrection._EPS if eps is None else eps
-        maxiter = MultiOrbitalLambdaCorrection._MAXITER if maxiter is None else maxiter
+        cls = MultiOrbitalLambdaCorrection
+        delta = cls._DELTA if delta is None else delta
+        eps = cls._EPS if eps is None else eps
+        maxiter = cls._MAXITER if maxiter is None else maxiter
+        distributed = comm is not None and comm.size > 1
+        first = cls._first_row(comm, chi_qw.shape[0])
 
         no2 = s_r.shape[0]
         atoms = np.zeros(int(round(np.sqrt(no2))), dtype=int) if atoms is None else np.asarray(atoms)
         # atom of every compound pair (12), -1 for a pair between atoms; on-site entries join two pairs of one atom
         pair_atom = np.where(atoms[:, None] == atoms[None, :], atoms[:, None], -1).reshape(-1)
         on_site = (pair_atom[:, None] == pair_atom[None, :]) & (pair_atom[:, None] >= 0)
-        basis = MultiOrbitalLambdaCorrection._allowed_basis(no2, on_site, transforms, tail)
+        basis = cls._allowed_basis(no2, on_site, transforms, tail)
+        on_site_pairs = np.ix_(pair_atom >= 0, pair_atom >= 0)  # the pairs the interaction contracts
+
+        star = cls._momentum_star(q_grid, chi_qw.shape[0], first)
+        site, between = np.flatnonzero(pair_atom >= 0), np.flatnonzero(pair_atom < 0)
+        separate = all(
+            a is None
+            or max(np.abs(a[np.ix_(site, between)]).max(initial=0.0), np.abs(a[np.ix_(between, site)]).max(initial=0.0))
+            < 1e-12
+            for a, *_ in star
+        )
+        pairs = site if separate and between.size else np.arange(no2)
+        cut = np.ix_(pairs, pairs)
+        star = [(None if a is None else a[cut], conj, irr, weight) for a, conj, irr, weight in star]
+        chi_cut = chi_qw if pairs.size == no2 else chi_qw[:, :, pairs[:, None], pairs[None, :]]
+        basis_cut = basis.reshape(no2, no2, -1)[cut].reshape(pairs.size**2, -1)
+        evaluations = [0]
 
         def coords(mat: np.ndarray) -> np.ndarray:
             return (basis.conj().T @ mat.reshape(-1)).real
 
-        chi_static = chi_qw[:, chi_qw.shape[1] // 2]  # omega=0 slice, the binding frequency
+        def mass(x: np.ndarray) -> np.ndarray:
+            return (basis @ x).reshape(no2, no2)
+
+        def evaluate(lam: np.ndarray, jacobian: bool = True) -> tuple:
+            evaluations[0] += 1
+            if distributed:
+                comm.bcast((lam[cut], jacobian), root=0)
+            g_cut, jac = cls.residual_and_jacobian(
+                chi_cut, lam[cut], s_r[cut], beta, nk_tot, star, jacobian, half_range, comm
+            )
+            g = np.zeros((no2, no2), dtype=np.complex128)
+            g[cut] = g_cut
+            n2 = pairs.size**2
+            return g, None if jac is None else (basis_cut.conj().T @ jac.reshape(n2, n2) @ basis_cut).real
+
+        chi_static = chi_qw[:, 0 if half_range else chi_qw.shape[1] // 2]  # omega=0 slice, the binding frequency
+        if distributed:
+            parts = comm.gather(chi_static, root=0)
+            if comm.rank != 0:
+                # serve rank 0's sum-rule evaluations on this rank's momenta until it stops, then take its outcome
+                while (request := comm.bcast(None, root=0)) is not None:
+                    cls.residual_and_jacobian(
+                        chi_cut, request[0], s_r[cut], beta, nk_tot, star, request[1], half_range, comm
+                    )
+                outcome = comm.bcast(None, root=0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            chi_static = np.concatenate(parts)
+
+        def release(outcome):
+            # ends the other ranks' service and hands them the outcome: the mass, or the error they raise as well
+            if distributed:
+                comm.bcast(None, root=0)
+                comm.bcast(outcome, root=0)
+            return outcome
+
         if q_grid is not None:
-            # the static feasibility/gap machinery keeps seeing the full BZ (one small slice, resident once)
-            chi_static = MultiOrbitalLambdaCorrection._expand_compound_slice_to_full_bz(chi_static, q_grid)
-        on_site_pairs = np.ix_(pair_atom >= 0, pair_atom >= 0)  # the pairs the interaction contracts
+            # the static inertia machinery keeps seeing the full BZ (one small slice, resident once)
+            chi_static = cls._expand_compound_slice_to_full_bz(chi_static, q_grid)
         chi_on_site = chi_static[(slice(None), *on_site_pairs)]
         chi_inv_static = np.linalg.inv(chi_on_site)
-        start = MultiOrbitalLambdaCorrection.get_lambda_start_matrix(chi_inv_static)
+        spectrum = cls._static_spectrum(chi_inv_static)
+        bound = -float(spectrum.min())
         hermitian = 0.5 * (chi_on_site + np.conj(np.swapaxes(chi_on_site, -1, -2)))
         negative = (np.linalg.eigvalsh(hermitian) < 0.0).sum(axis=1)
         inertia = (
             f"the static on-site susceptibility has {negative.min()} to {negative.max()} negative eigenvalues across "
             "the momenta"
         )
-        config.logger.info(f"Multi-orbital lambda correction: feasibility bound {start:.6f}; {inertia}.")
-        identity = (basis @ coords(np.diag(pair_atom >= 0).astype(np.complex128))).reshape(no2, no2)
-        offset = delta
-        for _ in range(MultiOrbitalLambdaCorrection._MAX_START_DOUBLINGS):
-            lambda_mat = (start + offset) * identity
-            gap = MultiOrbitalLambdaCorrection._static_gap(chi_inv_static, lambda_mat[on_site_pairs])
-            if gap > MultiOrbitalLambdaCorrection._GAP_TOL:
-                break
-            offset *= 2.0
-        else:
-            raise ValueError(
-                f"Multi-orbital lambda correction: the start leaves the static gap at {gap:.3e}, a static pole that "
-                "no allowed mass lifts (a crystal-field-split (polarized) inter-orbital sector)."
-            )
+        config.logger.info(f"Multi-orbital lambda correction: feasibility bound {bound:.6f}; {inertia}.")
 
-        for _ in range(maxiter):
-            g, jac = MultiOrbitalLambdaCorrection.residual_and_jacobian(chi_qw, lambda_mat, s_r, beta, nk_tot, q_grid)
-            grad = coords(g)
-            res = float(np.linalg.norm(grad))
-            if res < eps:
-                outside = g - (basis @ grad).reshape(no2, no2)
-                config.logger.info(
-                    "Multi-orbital lambda correction converged; on-site sum-rule residual outside the allowed masses "
-                    "(excluded tail entries, symmetry breaking of chi or the target) "
-                    f"{np.linalg.norm(outside * on_site):.3e}."
-                )
-                return lambda_mat
+        def spectrum_at(lam: np.ndarray) -> np.ndarray:
+            return cls._static_spectrum(chi_inv_static, lam[on_site_pairs])
 
-            hess = (basis.conj().T @ jac.reshape(no2 * no2, no2 * no2) @ basis).real
-            try:
-                step = np.linalg.solve(hess, -grad)
-            except np.linalg.LinAlgError:
-                step = np.linalg.lstsq(hess, -grad, rcond=None)[0]
-            d_lambda = (basis @ step).reshape(no2, no2)
+        def gap(lam: np.ndarray) -> float:
+            return float(np.abs(spectrum_at(lam)).min())
 
-            step_length = 1.0
-            for _ in range(MultiOrbitalLambdaCorrection._MAX_LINE_SEARCH):
-                candidate = lambda_mat + step_length * d_lambda
-                gap = MultiOrbitalLambdaCorrection._static_gap(chi_inv_static, candidate[on_site_pairs])
-                if (
-                    gap > MultiOrbitalLambdaCorrection._GAP_TOL
-                    and float(
-                        np.linalg.norm(
-                            coords(MultiOrbitalLambdaCorrection._residual(chi_qw, candidate, s_r, beta, nk_tot, q_grid))
-                        )
-                    )
-                    < res
-                ):
+        if positive:
+            reference = np.zeros(len(spectrum), dtype=int)
+            identity = mass(coords(np.diag(pair_atom >= 0).astype(np.complex128)))
+            offset = delta
+            for _ in range(cls._MAX_START_DOUBLINGS):
+                lambda_mat = (bound + offset) * identity
+                lowest = float(spectrum_at(lambda_mat).min())
+                if lowest > cls._GAP_TOL:
                     break
-                step_length *= 0.5
+                offset *= 2.0
             else:
-                break  # no admissible step (feasible and residual-decreasing) was found
-            lambda_mat = lambda_mat + step_length * d_lambda
+                raise release(
+                    ValueError(
+                        f"Multi-orbital lambda correction: the start leaves the static gap at {lowest:.3e}, a static pole "
+                        "that no allowed mass lifts (a crystal-field-split (polarized) inter-orbital sector)."
+                    )
+                )
+        else:
+            reference = (spectrum < 0.0).sum(axis=1)
+            lambda_mat = np.zeros((no2, no2), dtype=np.complex128)
+            if gap(lambda_mat) <= cls._GAP_TOL:
+                raise release(
+                    ValueError(
+                        f"Multi-orbital lambda correction: a static eigenvalue {gap(lambda_mat):.3e} at zero mass, closer to "
+                        "zero than the floor; its sign, which the mass must keep, is not resolved."
+                    )
+                )
 
-        gap = MultiOrbitalLambdaCorrection._static_gap(chi_inv_static, lambda_mat[on_site_pairs])
+        def admissible(lam: np.ndarray) -> bool:
+            values = spectrum_at(lam)
+            return float(np.abs(values).min()) > cls._GAP_TOL and np.array_equal((values < 0.0).sum(axis=1), reference)
+
+        def newton(lam: np.ndarray, target: np.ndarray | float) -> tuple:
+            # damped Newton iteration on coords(G(lam)) = target; returns (lam, G, residual norm, converged)
+            for _ in range(maxiter):
+                g, hess = evaluate(lam)
+                grad = coords(g) - target
+                res = float(np.linalg.norm(grad))
+                if res < eps:
+                    return lam, g, res, True
+                try:
+                    step = np.linalg.solve(hess, -grad)
+                except np.linalg.LinAlgError:
+                    step = np.linalg.lstsq(hess, -grad, rcond=None)[0]
+                d_lambda = mass(step)
+                step_length = 1.0
+                for _ in range(cls._MAX_LINE_SEARCH):
+                    candidate = lam + step_length * d_lambda
+                    if admissible(candidate) and np.linalg.norm(coords(evaluate(candidate, False)[0]) - target) < res:
+                        break
+                    step_length *= 0.5
+                else:
+                    break  # no admissible step (inertia kept and residual decreasing) was found
+                lam = lam + step_length * d_lambda
+            return lam, g, res, False
+
+        def continuation() -> tuple:
+            # pseudo-arclength continuation of H(x, t) = coords(G(mass(x))) - (1 - t) coords(G(0)) = 0 from (0, 0);
+            # returns (lam, G, residual norm, converged, largest t reached)
+            g, hess = evaluate(lambda_mat)
+            g0 = coords(g)
+            if np.linalg.norm(g0) < eps:
+                return lambda_mat, g, float(np.linalg.norm(g0)), True, 1.0
+            scale = float(np.median(np.abs(spectrum)))
+            tol = max(eps, cls._ARC_TOL * float(np.linalg.norm(g0)))
+            dim = g0.size
+            state = (lambda_mat, g, float(np.linalg.norm(g0)), 0.0)  # last accepted point and its t
+
+            def tangent(hess: np.ndarray, previous: np.ndarray) -> np.ndarray:
+                tau = np.linalg.svd(np.column_stack([hess, g0]))[2][-1]
+                return tau if tau @ previous > 0 else -tau
+
+            for orientation in (1.0, -1.0):
+                y, h, passed = np.zeros(dim + 1), cls._ARC_STEP * scale, False
+                tau = tangent(hess, np.append(np.zeros(dim), orientation))
+                for _ in range(cls._ARC_STEPS):
+                    predicted = y + h * tau
+                    point, accepted = predicted, False
+                    for _ in range(cls._ARC_CORRECTIONS):
+                        g_point, hess_point = evaluate(mass(point[:-1]))
+                        r = np.append(coords(g_point) - (1.0 - point[-1]) * g0, tau @ (point - predicted))
+                        if np.linalg.norm(r) < tol:
+                            accepted = admissible(mass(point[:-1]))
+                            break
+                        system = np.vstack([np.column_stack([hess_point, g0]), tau])
+                        point = point + np.linalg.lstsq(system, -r, rcond=None)[0]
+                    if not accepted:
+                        h *= 0.5
+                        if h < cls._ARC_MIN_STEP * scale:
+                            break
+                        continue
+                    state = (mass(point[:-1]), g_point, float(np.linalg.norm(coords(g_point))), point[-1])
+                    if point[-1] >= 1.0:
+                        # the crossing of t = 1: secant estimate, refined by the damped Newton iteration
+                        x = y[:-1] + (1.0 - y[-1]) / (point[-1] - y[-1]) * (point[:-1] - y[:-1])
+                        start = mass(x) if admissible(mass(x)) else mass(point[:-1])
+                        lam, g_root, res, converged = newton(start, 0.0)
+                        if converged:
+                            return lam, g_root, res, True, 1.0
+                        break
+                    passed = passed or point[-1] > 0.0
+                    if passed and point[-1] < 0.0:
+                        break  # folded back below the start level
+                    tau = tangent(hess_point, tau)
+                    y, h = point, min(2.0 * h, scale)
+            return (*state[:3], False, state[3])
+
+        found, reached = None, ""
+        previous = None if warm is None else warm.get("mass")
+        if previous is not None and not reference.any() and admissible(previous):
+            # a positive definite kept inertia makes the root unique: the iteration from the previous mass finds the
+            # root of the cold start
+            found, start = newton(previous, 0.0), "Newton from the previous mass"
+        if found is None or not found[3]:
+            if positive:
+                found, start = newton(lambda_mat, 0.0), "positive start"
+            else:
+                start = "continuation"
+                *found, t_reached = continuation()
+                reached = f" The continuation from zero mass reached t = {t_reached:.3f} of the target homotopy."
+        lambda_mat, g, res, converged = found
+        if converged:
+            outside = g - mass(coords(g))
+            config.logger.info(
+                f"Multi-orbital lambda correction converged after {evaluations[0]} sum-rule evaluations ({start}); "
+                "on-site sum-rule residual outside the allowed masses (excluded tail entries, symmetry breaking of chi "
+                f"or the target) {np.linalg.norm(outside * on_site):.3e}."
+            )
+            if warm is not None:
+                warm["mass"] = lambda_mat
+            return release(lambda_mat)
+
         hint = (
             " If one of them changes sign through zero between momenta, the bound follows the momentum grid and no "
             "mass restores the sum rule."
-            if negative.min() != negative.max()
+            if positive and negative.min() != negative.max()
             else ""
         )
-        raise RuntimeError(
-            f"Multi-orbital lambda correction did not converge: last sum-rule residual {res:.3e} (tolerance {eps:.1e}) "
-            f"at a static gap of {gap:.3e} (feasibility bound {start:.6f}); {inertia}.{hint} No mass is applied."
+        raise release(
+            RuntimeError(
+                f"Multi-orbital lambda correction did not converge: last sum-rule residual {res:.3e} (tolerance "
+                f"{eps:.1e}) at a static gap of {gap(lambda_mat):.3e} (feasibility bound {bound:.6f}); {inertia}.{hint}"
+                f"{reached} No mass is applied."
+            )
         )
 
     @staticmethod
@@ -875,10 +1100,12 @@ class MultiOrbitalLambdaCorrection:
         return np.linalg.inv(identity + chi_compound @ lambda_mat) @ chi_compound
 
     @staticmethod
-    def perform_single(chi_r: FourPoint, s_r: np.ndarray) -> tuple[FourPoint, np.ndarray]:
+    def perform_single(
+        chi_r: FourPoint, s_r: np.ndarray, positive: bool = True, warm: dict | None = None, comm=None
+    ) -> tuple[FourPoint, np.ndarray]:
         r"""
         Performs the matrix :math:`\lambda`-correction on the physical susceptibility for a single spin channel. The
-        sum rule is evaluated over the FULL Brillouin zone (per-slice expansion carrying the orbital rotations of
+        sum rule is evaluated over the FULL Brillouin zone (group by group, carrying the orbital rotations of
         symmetry-related momenta, see :meth:`find_lambda_matrix`) from an irreducible-wedge-resident complex128
         cache; the converged (point-group-invariant) mass is then applied to the irreducible-BZ representatives,
         consistent with the downstream full-BZ mapping. The atom of every orbital comes from
@@ -888,21 +1115,27 @@ class MultiOrbitalLambdaCorrection:
         (:meth:`_local_density_matrix`, :meth:`_tail_coefficient`).
 
         :param chi_r: Physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` in the irreducible BZ (no fermionic
-            frequencies, compressed momentum dimension). Consumed in place.
+            frequencies, compressed momentum dimension), with ``comm`` this rank's contiguous run of it. Consumed in
+            place.
         :param s_r: Local (AIM) sum-rule target :math:`S_r = \beta^{-1}\sum_\omega \chi_{r,\mathrm{loc}}(i\omega)`,
             a compound :math:`n_{\mathrm{o}}^2\times n_{\mathrm{o}}^2` matrix.
-        :return: A tuple of (i) the corrected susceptibility in the irreducible BZ and half bosonic frequency range,
+        :param positive: Whether the mass must make the static inverse susceptibility positive definite, see
+            :meth:`find_lambda_matrix`.
+        :param warm: The channel's warm-start state within a self-consistency cycle, see :meth:`find_lambda_matrix`.
+        :param comm: The MPI communicator when the momenta are spread over its ranks (collective, see
+            :meth:`find_lambda_matrix`); ``None`` on one process.
+        :return: A tuple of (i) the corrected susceptibility (this rank's momenta) in the half bosonic frequency range,
             and (ii) the determined mass matrix :math:`\Lambda_r`.
         """
         beta = config.sys.beta
         q_grid = config.lattice.k_grid
-        chi_r = chi_r.to_full_niw_range_by_conjugation()
+        # a susceptibility is its own partner under the reversal of its legs, chi(-w) = chi(w)^dagger as compound
+        # blocks (see to_full_niw_range_by_conjugation): the solve and the correction need only w >= 0
+        chi_r = chi_r.to_half_niw_range().to_compound_indices()
 
         # The complex128 susceptibility is cached on the irreducible wedge only (never inverted - the calibration
-        # runs in resolvent form); the Newton expands the slices to the full BZ on the fly.
-        chi_irr = chi_r.copy().to_compound_indices()
-        chi_qw = chi_irr.mat.astype(np.complex128)
-        chi_irr.free()
+        # runs in resolvent form); the solve sums the full BZ group by group on the wedge blocks.
+        chi_qw = chi_r.mat.astype(np.complex128)
 
         dmft = config.dmft
         atoms = (
@@ -921,12 +1154,14 @@ class MultiOrbitalLambdaCorrection:
             atoms=atoms,
             transforms=transforms,
             tail=None if rho is None else MultiOrbitalLambdaCorrection._tail_coefficient(rho),
+            positive=positive,
+            warm=warm,
+            half_range=True,
+            comm=comm,
         )
+        chi_r.mat = MultiOrbitalLambdaCorrection.apply_lambda_matrix(chi_qw, lambda_r)
         del chi_qw
-
-        chi_r = chi_r.to_compound_indices()
-        chi_r.mat = MultiOrbitalLambdaCorrection.apply_lambda_matrix(chi_r.mat.astype(np.complex128), lambda_r)
-        return chi_r.to_full_indices().to_half_niw_range(), lambda_r
+        return chi_r.to_full_indices(), lambda_r
 
     @staticmethod
     def _local_sum_rule(channel: SpinChannel) -> np.ndarray:
@@ -947,22 +1182,39 @@ class MultiOrbitalLambdaCorrection:
         return s_r
 
     @staticmethod
-    def perform(chi_phys_q_r: FourPoint, quiet: bool = False) -> FourPoint:
+    def perform(
+        chi_phys_q_r: FourPoint, quiet: bool = False, lambda_previous: dict | None = None, comm=None
+    ) -> tuple[FourPoint, LocalInteraction | None]:
         r"""
         Performs the multi-orbital matrix :math:`\lambda`-correction on the physical susceptibility of the object's
         channel, in the scheme of the configured lambda-correction type. With 'spch' each channel is calibrated
-        against its own local susceptibility sum rule. With 'sp' only the magnetic channel is corrected, against the
-        sum rule of both channels together: its target is the local magnetic sum rule minus the sum-rule residual of
-        the saved, uncorrected density susceptibility, :math:`S_m - \big((\beta n_{\mathbf{q}})^{-1}
-        \sum_{\mathrm{q}} \chi^{\mathrm{q}}_{d} - S_d\big)`, and the density susceptibility is returned unchanged. The
-        determined mass's Frobenius norm is appended to a text file (unless ``quiet``). Unlike the single-band
-        :meth:`LambdaCorrection.perform` this works for any number of orbitals.
+        against its own local susceptibility sum rule: the magnetic mass above the static feasibility bound, the
+        density mass at the root continued from zero mass that keeps the static inertia of the uncorrected density
+        susceptibility (see ``positive`` of :meth:`find_lambda_matrix`). With 'sp' only the magnetic channel is
+        corrected, against the sum rule of both channels together: its target is the local magnetic sum rule minus the
+        sum-rule residual of the saved, uncorrected density susceptibility, :math:`S_m - \big((\beta
+        n_{\mathbf{q}})^{-1} \sum_{\mathrm{q}} \chi^{\mathrm{q}}_{d} - S_d\big)`, and the density susceptibility is
+        returned unchanged. The determined mass's Frobenius norm is appended to a text file (unless ``quiet``). Unlike
+        the single-band :meth:`LambdaCorrection.perform` this works for any number of orbitals.
+
+        The mass is also returned as a channel interaction, so the vertex can take it over: the ladder of
+        :math:`\Gamma_r + \Lambda_r` (the mass a frequency-constant shift of the irreducible vertex) has exactly the
+        corrected susceptibility :math:`(\chi_r^{-1} + \Lambda_r)^{-1}` (see
+        :func:`~dgamore.sde_kernels.create_kernel_middle`).
 
         :param chi_phys_q_r: The momentum-dependent physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` to correct.
         :param quiet: If ``True``, the determined mass is not appended to the lambda text file (no file writes
             outside the run's regular per-iteration output). The 'sp' type reads the saved density susceptibility
             from file, so quiet evaluations use the last saved one.
-        :return: The :math:`\lambda`-corrected physical susceptibility (unchanged for 'sp' in the density channel).
+        :param lambda_previous: The self-consistency cycle's dict of per-channel states, keyed by the channel value:
+            each channel's solve starts from its previous one (``warm`` of :meth:`find_lambda_matrix`); ``None`` (the
+            one-shot correction) solves cold.
+        :param comm: The MPI communicator when the momenta are spread over its ranks: collective, every rank corrects
+            its own momenta with the common mass, rank 0 alone reads the target and writes the lambda file (see
+            :meth:`find_lambda_matrix`); ``None`` on one process.
+        :return: A tuple of (i) the :math:`\lambda`-corrected physical susceptibility (unchanged for 'sp' in the
+            density channel) and (ii) the mass :math:`\Lambda_r` as a :class:`~dgamore.interaction.LocalInteraction` in
+            the channel, ``None`` for an uncorrected channel.
         :raises ValueError: If the configured lambda-correction type is neither 'spch' nor 'sp'.
         """
         logger = config.logger
@@ -972,11 +1224,12 @@ class MultiOrbitalLambdaCorrection:
             raise ValueError("Lambda correction type must be either 'spch' or 'sp'.")
         if lambda_type == "sp" and channel != SpinChannel.MAGN:
             logger.info(f"Lambda correction type 'sp': the {channel.value} channel stays uncorrected.")
-            return chi_phys_q_r
+            return chi_phys_q_r, None
 
         logger.info(f"Performing multi-orbital lambda correction for {channel.value} channel.")
-        s_r = MultiOrbitalLambdaCorrection._local_sum_rule(channel)
-        if lambda_type == "sp":
+        root = comm is None or comm.rank == 0
+        s_r = MultiOrbitalLambdaCorrection._local_sum_rule(channel) if root else None
+        if root and lambda_type == "sp":
             chi_dens = FourPoint.load(
                 output_files.npy_path(
                     config.output.output_path, output_files.channel_name(output_files.CHI_PHYS_Q, SpinChannel.DENS)
@@ -986,21 +1239,28 @@ class MultiOrbitalLambdaCorrection:
                 has_compressed_q_dimension=True,
                 nq=chi_phys_q_r.nq,
             )
-            chi_dens = chi_dens.to_full_niw_range_by_conjugation().to_compound_indices()
+            chi_dens = chi_dens.to_half_niw_range().to_compound_indices()
             q_grid = config.lattice.k_grid
-            # ponytail: the density residual at zero mass reuses _residual (one needless batched inverse per
-            # frequency); sum the expanded slices directly if that shows up in a profile
-            s_r -= MultiOrbitalLambdaCorrection._residual(
+            # ponytail: the density residual at zero mass reuses residual_and_jacobian (one needless batched inverse
+            # per frequency); sum the wedge slices directly if that shows up in a profile
+            s_r -= MultiOrbitalLambdaCorrection.residual_and_jacobian(
                 chi_dens.mat,
                 np.zeros_like(s_r),
                 MultiOrbitalLambdaCorrection._local_sum_rule(SpinChannel.DENS),
                 config.sys.beta,
                 q_grid.nk_tot,
-                q_grid,
-            )
+                MultiOrbitalLambdaCorrection._momentum_star(q_grid, chi_dens.mat.shape[0]),
+                jacobian=False,
+                half_range=True,
+            )[0]
             chi_dens.free()
+        if comm is not None:
+            s_r = comm.bcast(s_r, root=0)
 
-        chi_phys_q_r, lambda_r = MultiOrbitalLambdaCorrection.perform_single(chi_phys_q_r, s_r)
+        warm = None if lambda_previous is None else lambda_previous.setdefault(channel.value, {})
+        chi_phys_q_r, lambda_r = MultiOrbitalLambdaCorrection.perform_single(
+            chi_phys_q_r, s_r, positive=channel != SpinChannel.DENS, warm=warm, comm=comm
+        )
         lambda_norm = float(np.linalg.norm(lambda_r))
         logger.info(
             f"Multi-orbital lambda correction for the {channel.value} channel applied "
@@ -1008,32 +1268,49 @@ class MultiOrbitalLambdaCorrection:
         )
 
         if not quiet:
-            with open(os.path.join(config.output.output_path, "lambda_trial.txt"), "a") as f:
-                f.write(f"lambda_{channel.value}_fro: {lambda_norm}\n")
+            if root:
+                with open(os.path.join(config.output.output_path, "lambda_trial.txt"), "a") as f:
+                    f.write(f"lambda_{channel.value}_fro: {lambda_norm}\n")
             if channel == SpinChannel.MAGN:
-                MultiOrbitalLambdaCorrection._log_pauli_diagnostic(chi_phys_q_r)
+                MultiOrbitalLambdaCorrection._log_pauli_diagnostic(chi_phys_q_r, comm)
 
-        return chi_phys_q_r
+        n_bands = chi_phys_q_r.n_bands
+        # compound rows pair (o1 o2), columns (o4 o3)
+        mass = LocalInteraction(lambda_r.reshape((n_bands,) * 4).transpose(0, 1, 3, 2), channel)
+        return chi_phys_q_r, mass
 
     @staticmethod
-    def _density_diagonal_sum(chi_r: FourPoint) -> np.ndarray:
+    def _density_diagonal_sum(chi_r: FourPoint, comm=None) -> np.ndarray | None:
         r"""
         Returns the density-diagonal, momentum- and frequency-summed corrected susceptibility per orbital,
         :math:`C_{r;1} = (\beta n_{\mathbf{q}})^{-1} \sum_{\mathrm{q}} \chi^{\mathrm{q}}_{r;1111}` (the
-        compound-diagonal entries :math:`(11)(11)`), evaluated over the FULL BZ. Operates on a copy, so ``chi_r`` is not
-        mutated.
+        compound-diagonal entries :math:`(11)(11)`), evaluated over the FULL BZ and both frequency signs as the sum rule
+        at zero mass (:meth:`residual_and_jacobian`), so the full BZ is never built. Operates on a copy, so ``chi_r`` is
+        not mutated.
 
-        :param chi_r: The corrected physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` in the irreducible BZ.
-        :return: The real array :math:`C_{r;a}`, shape ``[n_bands]``.
+        :param chi_r: The corrected physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` in the irreducible BZ, with
+            ``comm`` this rank's contiguous run of it.
+        :param comm: The MPI communicator when the momenta are spread over its ranks (collective); ``None`` on one
+            process.
+        :return: The real array :math:`C_{r;a}`, shape ``[n_bands]``, on rank 0 of ``comm``; ``None`` elsewhere.
         """
+        cls = MultiOrbitalLambdaCorrection
         n_bands = chi_r.n_bands
         q_grid = config.lattice.k_grid
-        full = chi_r.copy().to_full_niw_range_by_conjugation().map_to_full_bz(q_grid)
-        summed = full.to_compound_indices().mat.sum(axis=(0, 1)) / (config.sys.beta * q_grid.nk_tot)
-        return np.array([summed[a * n_bands + a, a * n_bands + a].real for a in range(n_bands)])
+        chi = chi_r.copy().to_half_niw_range().to_compound_indices().mat.astype(np.complex128)
+        zero = np.zeros((n_bands**2, n_bands**2), dtype=np.complex128)
+        star = cls._momentum_star(q_grid, chi.shape[0], cls._first_row(comm, chi.shape[0]))
+        summed = cls.residual_and_jacobian(
+            chi, zero, zero, config.sys.beta, q_grid.nk_tot, star, jacobian=False, half_range=True, comm=comm
+        )[0]
+        return (
+            None
+            if summed is None
+            else np.array([summed[a * n_bands + a, a * n_bands + a].real for a in range(n_bands)])
+        )
 
     @staticmethod
-    def _log_pauli_diagnostic(chi_magn: FourPoint) -> None:
+    def _log_pauli_diagnostic(chi_magn: FourPoint, comm=None) -> None:
         r"""
         Logs the largest-magnitude diagonal deviation - over all inequivalent atoms and orbitals - of the corrected
         susceptibility's density-diagonal sum from the exact Pauli value,
@@ -1045,20 +1322,29 @@ class MultiOrbitalLambdaCorrection:
         (corrected for type 'spch', uncorrected for 'sp') has already been saved. Skipped when the occupation metadata
         or the saved density susceptibility is unavailable.
 
-        :param chi_magn: The freshly corrected magnetic susceptibility :math:`\chi^{\mathrm{q}}_{m}` (irreducible BZ).
+        :param chi_magn: The freshly corrected magnetic susceptibility :math:`\chi^{\mathrm{q}}_{m}` (irreducible BZ),
+            with ``comm`` this rank's contiguous run of it.
+        :param comm: The MPI communicator when the momenta are spread over its ranks (collective; rank 0 reads the
+            density susceptibility and logs); ``None`` on one process.
         :return: None.
         """
         dens_path = output_files.npy_path(
             config.output.output_path, output_files.channel_name(output_files.CHI_PHYS_Q, SpinChannel.DENS)
         )
-        if not (config.sys.occ_dmft_per_ineq and config.dmft.ineq_ordering and os.path.exists(dens_path)):
+        root = comm is None or comm.rank == 0
+        ready = root and bool(config.sys.occ_dmft_per_ineq and config.dmft.ineq_ordering and os.path.exists(dens_path))
+        if comm is not None:
+            ready = comm.bcast(ready, root=0)
+        if not ready:
             return
 
+        c_m = MultiOrbitalLambdaCorrection._density_diagonal_sum(chi_magn, comm)
+        if not root:
+            return
         chi_dens = FourPoint.load(
             dens_path, SpinChannel.DENS, num_vn_dimensions=0, has_compressed_q_dimension=True, nq=chi_magn.nq
         )
         c_d = MultiOrbitalLambdaCorrection._density_diagonal_sum(chi_dens)
-        c_m = MultiOrbitalLambdaCorrection._density_diagonal_sum(chi_magn)
 
         worst_deviation, worst_ineq, worst_orbital = 0.0, None, None
         n_start = 0

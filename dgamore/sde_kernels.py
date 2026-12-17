@@ -389,6 +389,7 @@ def create_ladder_vertex_middle(
     v_nonloc: Interaction,
     chi: FourPoint,
     chi_hat: FourPoint,
+    mass: LocalInteraction | None = None,
 ) -> FourPoint:
     r"""
     Returns the matrix between the three-leg vertices of the ladder vertex built from the ladder of :math:`\Gamma_{r}`
@@ -408,7 +409,14 @@ def create_ladder_vertex_middle(
     frequency-constant shift). The first term never inverts a matrix that is singular where the auxiliary ladder is,
     so it stays exact wherever the physical susceptibility is regular. The second term carries
     :math:`(\mathbb{1} - U_{r} X)^{-1}`, singular there, and is formed only at the momenta where :math:`\hat\chi
-    \neq \chi` (an annealing, restriction or lambda correction of the channel).
+    \neq \chi` (an annealing, restriction or scalar lambda correction of the channel).
+
+    A static ``mass`` :math:`\Lambda_{r}` (the matrix lambda correction) is moved into the irreducible vertex,
+    :math:`V^{\mathbf{q}}_{r} \to V^{\mathbf{q}}_{r} + \Lambda_{r}` in :math:`D`, :math:`\mathcal{U}^{\mathbf{q}}_{r}`
+    and the first term: :math:`Y` is then the middle of the ladder of :math:`\Gamma_{r} + \Lambda_{r}`, whose
+    susceptibility is :math:`\hat\chi = (\chi^{-1} + \Lambda_{r})^{-1}` exactly, so the caller passes :math:`\hat\chi`
+    as ``chi`` too and no momentum gets the second term. In the auxiliary form the bracket becomes
+    :math:`(\mathcal{U} + \Lambda) - (\mathcal{U} + \Lambda)\hat\chi(\mathcal{U} + \Lambda)`.
 
     :param x_g: The summed ladder of :math:`\Gamma_{r}`, :math:`\frac{1}{\beta^2}\sum_{\nu\nu'}
         ((\chi^{\mathrm{q}\nu}_{0})^{-1} + \Gamma^{\omega\nu\nu'}_{r}/\beta^2)^{-1}`.
@@ -416,13 +424,16 @@ def create_ladder_vertex_middle(
     :param gchi0_q_core_sum: The frequency-summed bare bubble over the core box.
     :param u_loc: The bare local interaction :math:`U`.
     :param v_nonloc: The non-local interaction :math:`V^{\mathbf{q}}`.
-    :param chi: The shell-corrected physical susceptibility :math:`\chi^{\mathrm{q}}_{r}`.
+    :param chi: The shell-corrected physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` (of the ladder with the
+        mass, when given).
     :param chi_hat: The physical susceptibility the self-energy kernel reads.
+    :param mass: The static mass :math:`\Lambda_{r}` moved into the irreducible vertex (see
+        :func:`_gamma_ladder_shift_parts`), or ``None``.
     :return: The matrix :math:`Y^{\mathrm{q}}_{r}` as a :class:`FourPoint` in the channel of ``x_g`` (half niw range,
         no fermionic dimension).
     """
     u_r, v_r, u_tot, one, shell, d_inv = _gamma_ladder_shift_parts(
-        x_g, gchi0_q_full_sum, gchi0_q_core_sum, u_loc, v_nonloc
+        x_g, gchi0_q_full_sum, gchi0_q_core_sum, u_loc, v_nonloc, mass
     )
     middle = d_inv @ ((u_tot @ shell @ u_r).scale(-1.0) + v_r)
     delta = chi_hat - chi
@@ -455,6 +466,7 @@ def _gamma_ladder_shift_parts(
     gchi0_q_core_sum: FourPoint,
     u_loc: LocalInteraction,
     v_nonloc: Interaction,
+    mass: LocalInteraction | None = None,
 ) -> tuple:
     r"""
     Returns what the pole-free forms of the shell-corrected susceptibility, the kernel and the ladder vertex share: the
@@ -464,7 +476,11 @@ def _gamma_ladder_shift_parts(
     .. math:: D^{-1} = [\mathbb{1} + V^{\mathbf{q}}_{r} X + \mathcal{U}^{\mathbf{q}}_{r} S (\mathbb{1} - U_{r} X)]^{-1},
 
     in compound products, with :math:`X` the summed ladder of :math:`\Gamma_{r}`. :math:`D` is regular wherever the
-    physical susceptibility is, also where :math:`\mathbb{1} - U_{r} X` (the auxiliary ladder) is singular.
+    physical susceptibility is, also where :math:`\mathbb{1} - U_{r} X` (the auxiliary ladder) is singular. A static
+    ``mass`` :math:`\Lambda_{r}` enters as the frequency-constant shift :math:`V^{\mathbf{q}}_{r} \to
+    V^{\mathbf{q}}_{r} + \Lambda_{r}` of the irreducible vertex, here and in :math:`\mathcal{U}^{\mathbf{q}}_{r}`: the
+    parts are then those of the ladder of :math:`\Gamma_{r} + \Lambda_{r}`, whose physical susceptibility is
+    :math:`(\chi^{-1} + \Lambda_{r})^{-1}`.
 
     :param x_g: The summed ladder of :math:`\Gamma_{r}`, :math:`\frac{1}{\beta^2}\sum_{\nu\nu'}
         ((\chi^{\mathrm{q}\nu}_{0})^{-1} + \Gamma^{\omega\nu\nu'}_{r}/\beta^2)^{-1}`.
@@ -472,10 +488,14 @@ def _gamma_ladder_shift_parts(
     :param gchi0_q_core_sum: The frequency-summed bare bubble over the core box.
     :param u_loc: The bare local interaction :math:`U`.
     :param v_nonloc: The non-local interaction :math:`V^{\mathbf{q}}`.
-    :return: ``(u_r, v_r, u_tot, one, shell, d_inv)``.
+    :param mass: The static mass :math:`\Lambda_{r}` in the channel of ``x_g`` (see
+        :meth:`~dgamore.lambda_ops.MultiOrbitalLambdaCorrection.perform`), or ``None``.
+    :return: ``(u_r, v_r, u_tot, one, shell, d_inv)``, with the mass in ``v_r`` and ``u_tot``.
     """
     channel = x_g.channel
     u_r, v_r = u_loc.as_channel(channel), v_nonloc.as_channel(channel)
+    if mass is not None:
+        v_r = v_r + mass
     u_tot = u_r + v_r
     eye = np.eye(u_loc.n_bands)
     one = LocalInteraction(np.einsum("ad,bc->abcd", eye, eye), channel)  # the compound identity
@@ -490,6 +510,7 @@ def create_shell_corrected_chi_from_gamma_ladder(
     gchi0_q_core_sum: FourPoint,
     u_loc: LocalInteraction,
     v_nonloc: Interaction,
+    mass: LocalInteraction | None = None,
 ) -> FourPoint:
     r"""
     Returns the shell-corrected physical susceptibility of :func:`create_generalized_chi_q_with_shell_correction` from
@@ -500,7 +521,8 @@ def create_shell_corrected_chi_from_gamma_ladder(
 
     with :math:`D` of :func:`_gamma_ladder_shift_parts` (Woodbury identity on the frequency-constant shift, the
     auxiliary sum being :math:`X (\mathbb{1} - U_{r} X)^{-1}`). Neither :math:`\mathbb{1} - U_{r} X` nor :math:`X`
-    or :math:`U_{r}` is inverted, so the result stays exact where the auxiliary ladder is singular.
+    or :math:`U_{r}` is inverted, so the result stays exact where the auxiliary ladder is singular. With a ``mass``
+    it is the mass-corrected susceptibility :math:`(\chi^{-1} + \Lambda_{r})^{-1}`.
 
     :param x_g: The summed ladder of :math:`\Gamma_{r}`, :math:`\frac{1}{\beta^2}\sum_{\nu\nu'}
         ((\chi^{\mathrm{q}\nu}_{0})^{-1} + \Gamma^{\omega\nu\nu'}_{r}/\beta^2)^{-1}`.
@@ -508,9 +530,13 @@ def create_shell_corrected_chi_from_gamma_ladder(
     :param gchi0_q_core_sum: The frequency-summed bare bubble over the core box.
     :param u_loc: The bare local interaction :math:`U`.
     :param v_nonloc: The non-local interaction :math:`V^{\mathbf{q}}`.
+    :param mass: The static mass :math:`\Lambda_{r}` moved into the irreducible vertex (see
+        :func:`_gamma_ladder_shift_parts`), or ``None``.
     :return: The shell-corrected physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` as a :class:`FourPoint`.
     """
-    u_r, _, _, _, shell, d_inv = _gamma_ladder_shift_parts(x_g, gchi0_q_full_sum, gchi0_q_core_sum, u_loc, v_nonloc)
+    u_r, _, _, _, shell, d_inv = _gamma_ladder_shift_parts(
+        x_g, gchi0_q_full_sum, gchi0_q_core_sum, u_loc, v_nonloc, mass
+    )
     return (x_g + shell - shell @ u_r @ x_g) @ d_inv
 
 
@@ -522,6 +548,7 @@ def create_kernel_middle(
     v_nonloc: Interaction,
     chi: FourPoint,
     chi_hat: FourPoint,
+    mass: LocalInteraction | None = None,
 ) -> FourPoint:
     r"""
     Returns the matrix that right-multiplies the three-leg vertex of the ladder of :math:`\Gamma_{r}` in the
@@ -535,8 +562,11 @@ def create_kernel_middle(
     \gamma^{*}_{r} \mathcal{U}^{\mathbf{q}}_{r} \hat\chi`, the bracket of :func:`calculate_kernel_r_q` with the
     auxiliary three-leg vertex :math:`\gamma^{*}_{r} = \gamma^{\Gamma}_{r} (\mathbb{1} - U_{r} X)^{-1}`. The first
     term stays exact where the auxiliary ladder is singular; the second carries :math:`(\mathbb{1} - U_{r} X)^{-1}` and
-    is formed only at the momenta where :math:`\hat\chi \neq \chi` (an annealing, restriction or lambda correction of
-    the channel).
+    is formed only at the momenta where :math:`\hat\chi \neq \chi` (an annealing, restriction or scalar lambda
+    correction of the channel). With a static ``mass`` :math:`\Lambda_{r}` moved into the irreducible vertex (see
+    :func:`create_ladder_vertex_middle`), :math:`\gamma^{\Gamma}_{r} Y_{r} = \gamma^{*}_{r} - \gamma^{*}_{r}
+    (\mathcal{U}^{\mathbf{q}}_{r} + \Lambda_{r}) \hat\chi` with :math:`\hat\chi = (\chi^{-1} + \Lambda_{r})^{-1}`,
+    while the kernel still attaches the bare :math:`\mathcal{U}^{\mathbf{q}}_{r}`.
 
     :param x_g: The summed ladder of :math:`\Gamma_{r}`, :math:`\frac{1}{\beta^2}\sum_{\nu\nu'}
         ((\chi^{\mathrm{q}\nu}_{0})^{-1} + \Gamma^{\omega\nu\nu'}_{r}/\beta^2)^{-1}`.
@@ -544,11 +574,16 @@ def create_kernel_middle(
     :param gchi0_q_core_sum: The frequency-summed bare bubble over the core box.
     :param u_loc: The bare local interaction :math:`U`.
     :param v_nonloc: The non-local interaction :math:`V^{\mathbf{q}}`.
-    :param chi: The shell-corrected physical susceptibility :math:`\chi^{\mathrm{q}}_{r}`.
+    :param chi: The shell-corrected physical susceptibility :math:`\chi^{\mathrm{q}}_{r}` (of the ladder with the
+        mass, when given).
     :param chi_hat: The physical susceptibility the self-energy kernel reads.
+    :param mass: The static mass :math:`\Lambda_{r}` moved into the irreducible vertex (see
+        :func:`_gamma_ladder_shift_parts`), or ``None``.
     :return: The matrix :math:`Y^{\mathrm{q}}_{r}` as a :class:`FourPoint` (half niw range, no fermionic dimension).
     """
-    u_r, _, u_tot, one, _, d_inv = _gamma_ladder_shift_parts(x_g, gchi0_q_full_sum, gchi0_q_core_sum, u_loc, v_nonloc)
+    u_r, _, u_tot, one, _, d_inv = _gamma_ladder_shift_parts(
+        x_g, gchi0_q_full_sum, gchi0_q_core_sum, u_loc, v_nonloc, mass
+    )
     delta = chi_hat - chi
     for start, stop in _changed_momentum_windows(delta):
         x_w = x_g.take_q_index_slice(start, stop, copy=False)
