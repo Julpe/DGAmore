@@ -11,11 +11,13 @@ import pytest
 
 import dgamore.config as config
 import dgamore.greens_function as gf_module
+import dgamore.mpi_utils as mpi_utils
 import dgamore.n_point_base as npb
 from dgamore.greens_function import GreensFunction, get_total_fill, update_mu
 from dgamore.matsubara_frequencies import MFHelper
 from dgamore.mpi_utils import MpiDistributor
 from dgamore.self_energy import SelfEnergy
+from tests.conftest import FAKE_MPI
 from tests.conftest import emery_hk
 from tests.conftest import run_parallel
 from tests.conftest import traced_peak
@@ -194,6 +196,29 @@ def test_get_g_full_mirrors_the_negative_frequencies_from_the_positive_ones_bit_
     dyson[(..., *rows, slice(None))] -= sig_mat.reshape(*nk, ns, ns, 2 * niv)[..., niv:]
     inverse = GreensFunction._invert_last_orbital_block(dyson)[(..., *rows, slice(None))]
     assert np.allclose(g[..., niv:], inverse, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7])
+@pytest.mark.parametrize("orbitals", [None, np.array([0, 2])])
+def test_get_g_full_on_root_gives_rank_0_the_bits_of_the_build_on_one_rank(size, orbitals, monkeypatch):
+    """With every rank inverting its share of the momenta, rank 0 holds the Green's function of the one-rank build."""
+    monkeypatch.setattr(mpi_utils, "MPI", FAKE_MPI)
+    nk, nb, niv, beta, mu = (3, 2, 1), 3, 5, 5.0, 0.3
+    rng = np.random.default_rng(7)
+    ek = rng.standard_normal((*nk, nb, nb)) + 1j * rng.standard_normal((*nk, nb, nb))
+    ns = nb if orbitals is None else len(orbitals)
+    shape = (*nk, ns, ns, 2 * niv)
+    sig_mat = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex64)
+    sig = SelfEnergy(sig_mat, nk=nk, beta=beta)
+    expected = GreensFunction.get_g_full(sig, mu, ek, beta, orbitals=orbitals)
+
+    def fn(comm, rank):
+        return GreensFunction.get_g_full_on_root(comm, sig if rank == 0 else None, mu, ek, beta, orbitals=orbitals)
+
+    g, *others = run_parallel(size, fn)[1]
+    assert others == [None] * (size - 1)
+    assert g.mat.dtype == expected.mat.dtype and np.array_equal(g.mat, expected.mat)
+    assert g._sigma is sig and g._ek is ek and (g.nq, g._beta, g._mu) == (nk, beta, mu)
 
 
 def test_get_fill_nonlocal_caches_and_does_not_write_config(monkeypatch):

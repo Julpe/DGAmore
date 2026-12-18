@@ -6,15 +6,18 @@
 
 import itertools
 import os
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
 import dgamore.local_n_point as local_n_point
 from dgamore.local_n_point import LocalNPoint
+from tests.conftest import traced_peak
 
 # captured at import time, before the autouse fixtures replace them with no-ops
 _real_np_save, _real_flush_and_drop = np.save, local_n_point.flush_and_drop
+_real_save_strided = local_n_point.save_strided
 
 
 def test_initializes_with_valid_parameters():
@@ -483,6 +486,44 @@ def test_save_writes_the_positive_half_and_leaves_the_object_unchanged(monkeypat
     obj.save(output_dir=str(tmp_path), name="dump")
     assert np.array_equal(np.load(tmp_path / "dump.npy"), mat[:, :, 2:] if full_niw_range else mat)
     assert np.array_equal(obj.mat, mat) and obj.full_niw_range == full_niw_range
+
+
+@pytest.mark.parametrize("niv_cut", [None, 2])
+def test_save_writes_a_non_contiguous_matrix_in_blocks_to_the_bytes_of_np_save(monkeypatch, tmp_path, niv_cut):
+    """save writes a matrix that is neither C- nor F-contiguous in blocks, to the very file np.save gives for it."""
+    handed = MagicMock(side_effect=_real_np_save)
+    monkeypatch.setattr(np, "save", handed)
+    monkeypatch.setattr(local_n_point, "save_strided", _real_save_strided)
+    monkeypatch.setattr(local_n_point, "SAVE_BLOCK_BYTES", 256)  # the matrix takes several blocks
+    stored = (np.arange(2 * 2 * 3 * 8 * 8) + 1j).astype(np.complex64).reshape(8, 2, 3, 8, 2)
+    obj = LocalNPoint(stored.transpose(1, 4, 2, 0, 3), 2, 1, 2, full_niw_range=False)
+    assert not obj.mat.flags.c_contiguous and not obj.mat.flags.f_contiguous
+    obj.save(output_dir=str(tmp_path), name="dump", niv_cut=niv_cut)
+    handed.assert_not_called()
+    _real_np_save(tmp_path / "reference.npy", np.ascontiguousarray(obj.mat if niv_cut is None else obj.cut_niv(2).mat))
+    assert (tmp_path / "dump.npy").read_bytes() == (tmp_path / "reference.npy").read_bytes()
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_save_leaves_a_contiguous_matrix_to_np_save(monkeypatch, tmp_path, order):
+    """save hands a C- or F-contiguous matrix to np.save as it is."""
+    handed = MagicMock()
+    monkeypatch.setattr(np, "save", handed)
+    monkeypatch.setattr(local_n_point, "save_strided", MagicMock(side_effect=AssertionError))
+    mat = np.asarray((np.arange(2 * 2 * 3 * 4) + 1j).reshape(2, 2, 3, 4), dtype=np.complex64, order=order)
+    LocalNPoint(mat, 2, 1, 1, full_niw_range=False).save(output_dir=str(tmp_path), name="dump")
+    assert handed.call_args.args[1] is mat
+
+
+def test_save_holds_one_block_beside_a_non_contiguous_matrix(monkeypatch, tmp_path):
+    """save of a non-contiguous matrix allocates its blocks, never a copy of the matrix."""
+    monkeypatch.setattr(local_n_point, "save_strided", _real_save_strided)
+    monkeypatch.setattr(local_n_point, "SAVE_BLOCK_BYTES", 1 << 18)
+    stored = np.ones((64, 2, 64, 2, 64), dtype=np.complex64)  # 8 MB
+    obj = LocalNPoint(stored.transpose(1, 3, 4, 0, 2), 2, 1, 2, full_niw_range=False)
+    _, peak = traced_peak(lambda: obj.save(output_dir=str(tmp_path), name="dump"))
+    assert os.path.getsize(tmp_path / "dump.npy") > stored.nbytes
+    assert peak < stored.nbytes // 4
 
 
 @pytest.mark.parametrize("niw", [3, 4])

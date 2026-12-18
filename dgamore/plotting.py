@@ -188,7 +188,7 @@ def sigma_loc_checks(
     axes[1].set_ylim(None, 0)
     plt.tight_layout()
     if save:
-        plt.savefig(os.path.join(output_dir, f"sde_{name}_check.pdf"), bbox_inches="tight", pad_inches=0.05)
+        fig.savefig(os.path.join(output_dir, f"sde_{name}_check.pdf"), bbox_inches="tight", pad_inches=0.05)
     if show:
         plt.show()
     else:
@@ -264,7 +264,7 @@ def chi_checks(
     axes[1].set_xlim(-1, 10)
     plt.tight_layout()
     if save:
-        plt.savefig(os.path.join(output_dir, f"chi_dens_magn_{name}.pdf"), bbox_inches="tight", pad_inches=0.05)
+        fig.savefig(os.path.join(output_dir, f"chi_dens_magn_{name}.pdf"), bbox_inches="tight", pad_inches=0.05)
     if show:
         plt.show()
     else:
@@ -317,7 +317,7 @@ def plot_nu_nup(
     w = "0" if omega == 0 else rf"{2 * omega}\pi/\beta"
     fig.suptitle(rf"{name}, orbitals {''.join(str(o) for o in orbs)}, $\omega = {w}$")
     if do_save:
-        plt.savefig(os.path.join(output_dir, f"{name}_w{omega}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
+        fig.savefig(os.path.join(output_dir, f"{name}_w{omega}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
     if show:
         plt.show()
     else:
@@ -376,7 +376,7 @@ def plot_two_point_kx_ky(
     axes[1].tick_params(labelleft=False)
     fig.suptitle(rf"${title}_{{{orbs[0]}{orbs[1]}}}(k_x, k_y, k_z = 0;\, \nu = \pi/\beta)$")
     if save:
-        plt.savefig(os.path.join(output_dir, f"{name}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
+        fig.savefig(os.path.join(output_dir, f"{name}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
     if show:
         plt.show()
     else:
@@ -428,7 +428,7 @@ def plot_two_point_kx_ky_real_and_imag(
         _format_k_axes(ax, kx, ky, zone_boundary=False)
         _colorbar(fig, ax, im)
         if save:
-            plt.savefig(
+            fig.savefig(
                 os.path.join(output_dir, f"{name}_{"real" if part == "Re" else "imag"}.pdf"),
                 bbox_inches="tight",
                 pad_inches=0.05,
@@ -531,7 +531,7 @@ def plot_gap_function(
     channel = {"sing": "singlet", "trip": "triplet"}.get(obj.channel.value, obj.channel.value)
     fig.suptitle(rf"{channel}: $\mathrm{{Re}}\,\Delta_{{{orbs[0]}{orbs[1]}}}(k_x, k_y, k_z = 0;\, \nu)$")
     if do_save:
-        plt.savefig(os.path.join(output_dir, f"{name}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
+        fig.savefig(os.path.join(output_dir, f"{name}.pdf"), bbox_inches="tight", pad_inches=0.05, dpi=300)
     if show:
         plt.show()
     else:
@@ -650,6 +650,6 @@ def plot_spectrum(
 
     plt.tight_layout()
     if do_save:
-        plt.savefig(os.path.join(output_dir, f"spectrum_{name}.png"), dpi=400)
+        fig.savefig(os.path.join(output_dir, f"spectrum_{name}.png"), dpi=400)
     if show:
         plt.show()

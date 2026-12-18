@@ -11,9 +11,11 @@ which both validates correctness and locks the behavior of the memory-optimized 
 
 import threading
 import types
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import scipy as sp
 
 import dgamore.config as config
 import dgamore.mpi_utils as mpi_utils
@@ -236,6 +238,15 @@ def test_momentum_pp_bubble_is_local_pp_bubble_in_acbd_layout():
     assert np.allclose(momentum.mat, local_acbd.mat[..., 0, :][None, None, None] / (-beta), atol=1e-4)
 
 
+def _transform_spy(monkeypatch, record) -> None:
+    """Calls ``record`` with every array a bubble transforms, whole or inside the box of its irreducible rows."""
+    ifftn, boxed = sp.fft.ifftn, BubbleGenerator._inverse_transform_rows
+    monkeypatch.setattr(sp.fft, "ifftn", lambda x, **kwargs: record(x) or ifftn(x, **kwargs))
+    monkeypatch.setattr(
+        BubbleGenerator, "_inverse_transform_rows", staticmethod(lambda out, *args: record(out) or boxed(out, *args))
+    )
+
+
 def _fft_bubble_reference(g, niw, niv, q_grid, beta):
     """Computes the single-rank rank-0 FFT bubble (the mock-comm path) as the distributed-path reference."""
     from dgamore.mpi_utils import MpiDistributor
@@ -306,8 +317,8 @@ def test_fft_bubble_distributed_transforms_component_groups_within_the_round_buf
     g = g.compress_q_dimension() if compressed else g
     q_grid = bz.KGrid(nk, bz.two_dimensional_square_symmetries())
     ref = _fft_bubble_reference(g, niw, niv, q_grid, beta)
-    shapes, ifftn = [], sp.fft.ifftn
-    monkeypatch.setattr(sp.fft, "ifftn", lambda x, **kwargs: shapes.append(x.shape) or ifftn(x, **kwargs))
+    shapes = []
+    _transform_spy(monkeypatch, lambda x: shapes.append(x.shape))
 
     # one Green's function per fake rank, as every MPI rank holds its own: cut_niv parks its source's mat at None
     # while it clones it (_clone_without_mat), so ranks sharing one object race on it
@@ -328,17 +339,16 @@ def test_fft_bubble_distributed_transforms_component_groups_within_the_round_buf
 
 
 def test_distributed_bubble_shares_one_real_space_window_per_node_and_no_reversed_copy(monkeypatch):
-    """The distributed bubble shares only the R-space Green's function per node; partners are read at -R from it."""
+    """The node's ranks build one frequency-first R-space window in place, with no transformed copy of G on any rank."""
     monkeypatch.setattr(mpi_utils, "MPI", FAKE_MPI)
     nk, nb, niv, niw, beta = (4, 4, 1), 2, 2, 2, 2.5
     g = _make_momentum_g(nk, nb, niv + niw + 2, seed=13)
     q_grid = bz.KGrid(nk, bz.two_dimensional_square_symmetries())
     ref = _fft_bubble_reference(g, niw, niv, q_grid, beta)
     g_ranks = [g.copy() for _ in range(2)]
-    calls, build = [], mpi_utils.build_node_shared_array
-    monkeypatch.setattr(
-        mpi_utils, "build_node_shared_array", lambda comm, fn, *a: calls.append(comm.Get_rank()) or build(comm, fn, *a)
-    )
+    shapes, allocate = [], mpi_utils.allocate_node_shared_array
+    spy = lambda comm, shape, *args: shapes.append(shape) or allocate(comm, shape, *args)
+    monkeypatch.setattr(mpi_utils, "allocate_node_shared_array", spy)
 
     def fn(comm, rank):
         node_comm = comm.Split_type(FAKE_MPI.COMM_TYPE_SHARED)
@@ -347,9 +357,11 @@ def test_distributed_bubble_shares_one_real_space_window_per_node_and_no_reverse
             dist, g_ranks[rank], niw, niv, q_grid, beta, node_comm=node_comm
         ).mat
 
+    transforms = MagicMock(wraps=GreensFunction.fft)
+    monkeypatch.setattr(GreensFunction, "fft", lambda self, *args, **kwargs: transforms(self, *args, **kwargs))
     _, res = run_parallel(2, fn, hostnames=["n0", "n0"])
     assert np.array_equal(np.concatenate(res, axis=0), ref.mat)
-    assert sorted(calls) == [0, 1]
+    assert shapes == [(2 * (niv + niw), 16, nb, nb)] * 2 and not transforms.called
 
 
 @pytest.mark.parametrize("ranks, kind", [(1, "plain"), (2, "plain"), (3, "crossing"), (2, "transposed")])
@@ -448,8 +460,8 @@ def test_bubble_with_a_core_box_transforms_one_column_per_piece_and_no_outer_col
     monkeypatch.setattr(bubble_gen, "SUMMED_COLUMNS", 4)
     nk, nb, niv, niv_core, niw, beta = (4, 2, 1), 2, 6, 2, 2, 2.5
     g, q_grid = _make_momentum_g(nk, nb, niv + niw + 2, seed=44), bz.KGrid(nk, symmetries=[])
-    shapes, ifftn = [], sp.fft.ifftn
-    monkeypatch.setattr(sp.fft, "ifftn", lambda x, **kwargs: shapes.append(x.shape) or ifftn(x, **kwargs))
+    shapes = []
+    _transform_spy(monkeypatch, lambda x: shapes.append(x.shape))
     _core_and_outer_sum(ranks, g, niw, niv, niv_core, q_grid, beta)
     pieces = BubbleGenerator._summed_pieces(niv, niv_core)
     assert [piece.tolist() for piece in pieces] == [[0, 1, 2, 3], [8, 9, 10, 11]]
@@ -516,9 +528,8 @@ def test_bubble_calls_release_once_after_reading_the_greens_function_and_before_
     q_grid = bz.KGrid(nk, bz.two_dimensional_square_symmetries())
     ref = _fft_bubble_reference(g, niw, niv, q_grid, beta)
     g_ranks = [g.copy() for _ in range(ranks)]
-    events, ifftn = [], sp.fft.ifftn
-    me = threading.get_ident
-    monkeypatch.setattr(sp.fft, "ifftn", lambda x, **kwargs: events.append(("transform", me())) or ifftn(x, **kwargs))
+    events, me = [], threading.get_ident
+    _transform_spy(monkeypatch, lambda x: events.append(("transform", me())))
 
     def fn(comm, rank):
         dist = MpiDistributor.create_distributor(ntasks=q_grid.nk_irr, comm=comm)
@@ -539,6 +550,20 @@ def test_bubble_calls_release_once_after_reading_the_greens_function_and_before_
         and [e for e, t in events if t == thread].count("release") == 1
         for thread in threads
     )
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_column_transform_runs_inside_the_box_of_the_irreducible_rows_with_the_whole_transforms_bits(symmetric, dtype):
+    """The irreducible rows carry the bits of the whole inverse transform; lines outside their box stay unfinished."""
+    nk = (6, 6, 4)
+    q_grid = bz.KGrid(nk, bz.two_dimensional_square_symmetries() if symmetric else [])
+    rng = np.random.default_rng(8)
+    out = (rng.standard_normal((*nk, 3)) + 1j * rng.standard_normal((*nk, 3))).astype(dtype)
+    whole = sp.fft.ifftn(out.copy(), axes=(0, 1, 2))
+    rows = BubbleGenerator._inverse_transform_rows(out, q_grid, q_grid.irreducible_box())
+    assert rows.dtype == dtype and np.array_equal(rows, whole.reshape(q_grid.nk_tot, -1)[q_grid.irrk_ind])
+    assert np.array_equal(out, whole) == (not symmetric)
 
 
 def test_column_pass_holds_one_component_group_of_a_column_not_the_whole_column():
@@ -656,8 +681,8 @@ def test_crossing_bubble_of_a_crossing_g_transforms_only_the_computed_columns_an
     g = g.compress_q_dimension() if compressed else g
     q_grid = bz.KGrid(nk, bz.two_dimensional_square_symmetries())
     n_computed = len(BubbleGenerator._crossing_columns(MFHelper.wn(niw, return_only_positive=True), niv)[0])
-    shapes, ifftn = [], sp.fft.ifftn
-    monkeypatch.setattr(sp.fft, "ifftn", lambda x, **kwargs: shapes.append(x.shape) or ifftn(x, **kwargs))
+    shapes = []
+    _transform_spy(monkeypatch, lambda x: shapes.append(x.shape))
     ref = _fft_bubble_reference(g, niw, niv, q_grid, beta).mat
     assert sum(s[-1] for s in shapes) == n_computed < (niw + 1) * 2 * niv
     shapes.clear()
@@ -724,8 +749,8 @@ def test_bubble_of_a_hermitian_g_without_time_reversal_transforms_every_column(r
 
         return np.concatenate(run_parallel(ranks, fn)[1], axis=0)
 
-    shapes, ifftn = [], sp.fft.ifftn
-    monkeypatch.setattr(sp.fft, "ifftn", lambda x, **kwargs: shapes.append(x.shape) or ifftn(x, **kwargs))
+    shapes = []
+    _transform_spy(monkeypatch, lambda x: shapes.append(x.shape))
     result = bubble(0)
     assert sum(int(np.prod(s[3:])) for s in shapes) == (niw + 1) * 2 * niv * nb**4
     monkeypatch.setattr(BubbleGenerator, "_has_crossing_symmetries", staticmethod(lambda *args: False))
@@ -771,8 +796,8 @@ def test_bubble_of_a_transposed_g_transforms_only_its_independent_orbital_compon
     with monkeypatch.context() as mp:
         mp.setattr(BubbleGenerator, "_orbital_transpose_permutation", staticmethod(lambda *args, **kwargs: None))
         every = bubble()
-    shapes, ifftn = [], sp.fft.ifftn
-    monkeypatch.setattr(sp.fft, "ifftn", lambda x, **kwargs: shapes.append(x.shape) or ifftn(x, **kwargs))
+    shapes = []
+    _transform_spy(monkeypatch, lambda x: shapes.append(x.shape))
     independent = bubble()
     wn = MFHelper.wn(niw, return_only_positive=True)
     crossing = BubbleGenerator._has_crossing_symmetries(g, niv + niw)

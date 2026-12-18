@@ -4546,6 +4546,21 @@ def test_column_sde_on_star_weighted_rows_matches_the_unfolded_contraction(latti
     assert np.allclose(weighted, unfolded, atol=1e-11 * np.abs(unfolded).max())
 
 
+@pytest.mark.parametrize("lattice", ["square", "triangular"])
+def test_star_weighted_columns_are_transformed_inside_the_box_of_their_rows_with_the_whole_transforms_bits(
+    lattice, monkeypatch
+):
+    """Scattered columns transformed inside the box of the irreducible rows carry the bits of the whole transform."""
+    monkeypatch.setattr(mpi_utils, "MPI", FAKE_MPI)
+    kernel, giwk = _point_group_sde_setup(lattice)
+    x, y = config.lattice.k_grid.irreducible_box()
+    inside = _run_column_sde_parallel(1, kernel, giwk, symmetric=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(bz.KGrid, "irreducible_box", lambda self: (slice(None), slice(None)))
+        whole = _run_column_sde_parallel(1, kernel, giwk, symmetric=True)
+    assert (x.stop - x.start) * (y.stop - y.start) < np.prod(config.lattice.nk[:2]) and np.array_equal(inside, whole)
+
+
 def _transposed_shapes(monkeypatch):
     """Records the orbital shape of every column block the transpose hands to the contraction."""
     shapes, transpose = [], mpi_utils.transpose_columns
@@ -4620,6 +4635,25 @@ def test_point_group_covariance_in_double_precision_holds_to_the_accuracy_of_the
     assert covariant.mat.dtype == np.complex128 and nonlocal_sde._has_point_group_covariance(covariant.mat)
     assert not nonlocal_sde._has_point_group_covariance(changed)
     assert nonlocal_sde._has_point_group_covariance(changed.astype(np.complex64))
+
+
+@pytest.mark.parametrize("lattice", ["triangular", "square"])
+def test_point_group_generators_are_few_elements_whose_products_give_every_element(lattice):
+    """The generators are a proper subset of the group, and their products reach every element's map and unitary."""
+    _point_group_sde_setup(lattice)
+    maps, us = config.lattice.k_grid.auto_point_group()
+    generators = nonlocal_sde._point_group_generators(maps, us)
+    first = lambda u: np.round(u, 6).ravel()[np.flatnonzero(np.round(u, 6))[0]]
+    signless = lambda idx, u: (idx.tobytes(), (np.round(u, 6) * np.sign(first(u)) + 0.0).tobytes())
+    reached, frontier = {signless(maps[0], us[0])}, [(maps[0], us[0])]
+    while frontier:
+        idx, u = frontier.pop()
+        for product in [(maps[g][idx], us[g] @ u) for g in generators]:
+            if signless(*product) not in reached:
+                reached.add(signless(*product))
+                frontier.append(product)
+    assert 0 < len(generators) < len(maps) - 1 and 0 not in generators
+    assert reached == {signless(idx, u) for idx, u in zip(maps, us)}
 
 
 @pytest.mark.parametrize("size", [1, 3])
@@ -5052,6 +5086,7 @@ def test_sde_chunk_budget_is_the_job_wide_minimum(monkeypatch):
 )
 def test_interpolate_sigma_unfolds_distributed_pole_fits_to_the_full_bz(monkeypatch, size, symmetries):
     """interpolate_sigma fits the flagged irreducible momenta across ranks and unfolds them to the full BZ on rank 0."""
+    monkeypatch.setattr(mpi_utils, "MPI", FAKE_MPI)
     config.logger = MagicMock()
     beta, x, hartree, niv = 10.0, -0.3, 1.5, 200
     config.lattice.nk = (4, 4, 1)
@@ -5082,6 +5117,32 @@ def test_interpolate_sigma_unfolds_distributed_pole_fits_to_the_full_bz(monkeypa
     assert np.allclose(results[0][flagged][..., inner], expected_inner[flagged], atol=1e-5)
     assert np.allclose(results[0][~flagged][..., inner], plain[~flagged][..., inner])
     assert np.allclose(results[0][..., ~inner], plain[..., ~inner])
+
+
+@pytest.mark.parametrize("size", [2, 3, 5])
+def test_interpolate_sigma_spreads_the_regridding_over_the_ranks(monkeypatch, size):
+    """Every rank re-grids its share of the irreducible zone, and rank 0 unfolds the bits of the one-rank result."""
+    monkeypatch.setattr(mpi_utils, "MPI", FAKE_MPI)
+    config.lattice.nk = (4, 4, 1)
+    config.lattice.k_grid = grid = bz.KGrid(config.lattice.nk, symmetries=bz.two_dimensional_square_symmetries())
+    vn = MFHelper.vn(6, 1.0)
+    signal = 1.0 - 1j * np.sign(vn) * (0.1 + 0.2 * np.abs(vn))
+    weight = 1.0 + np.arange(16.0).reshape(4, 4, 1, 1, 1, 1)
+    sigma = SelfEnergy(weight * signal, nk=(4, 4, 1), beta=1.0)
+    irr = sigma.reduce_q(grid.get_irrq_list())
+    expected = irr.interpolate(2.0, 6).map_to_full_bz(grid).decompress_q_dimension().mat
+    regridded, regrid = [], SelfEnergy.interpolate
+    monkeypatch.setattr(
+        SelfEnergy, "interpolate", lambda self, *a, **kw: regridded.append(self.mat.shape[0]) or regrid(self, *a, **kw)
+    )
+
+    def fn(comm, rank):
+        out = nonlocal_sde.interpolate_sigma(sigma.copy(), beta_target=2.0, niv_target=6, comm=comm)
+        return None if out is None else out.mat
+
+    full, *others = run_parallel(size, fn)[1]
+    assert others == [None] * (size - 1) and np.array_equal(full, expected)
+    assert len(regridded) == size and max(regridded) < grid.nk_irr and sum(regridded) == grid.nk_irr
 
 
 def test_interpolate_sigma_without_flagged_momenta_equals_the_plain_interpolation():
@@ -5366,6 +5427,7 @@ def test_loop_prunes_the_iterates_outside_the_mixing_history_without_save_sigma_
     config.self_consistency.save_sigma_iterates = save_iterates
     prune = MagicMock()
     monkeypatch.setattr(nonlocal_sde, "_prune_sigma_iterates", prune)
+    monkeypatch.setattr(os, "replace", MagicMock())  # conftest stubs np.save out, so no iterate is there to move
     run()
     assert [call.args[0] for call in prune.call_args_list] == ([] if save_iterates else [-1, 0, 1, 2, 3, 6])
 
@@ -5391,6 +5453,21 @@ def test_finished_loop_leaves_the_iterates_only_with_save_sigma_iterates(monkeyp
         assert not np.array_equal(np.load(folder / "sigma_dga_iteration_3.npy"), final)
     else:
         assert not folder.exists()
+
+
+def test_finished_loop_moves_its_last_iterate_to_sigma_dga_without_save_sigma_iterates(monkeypatch, tmp_path):
+    """Without save_sigma_iterates the file of the last iterate becomes sigma_dga.npy, which is not written again."""
+    step = _affine_core_step(_STABLE_GAINS)
+    run, _, _ = _setup_self_energy_loop(monkeypatch, tmp_path, step, max_iter=3, epsilon=0.0)
+    config.self_consistency.save_sigma_iterates = False
+    written = []
+    save = lambda path, arr, **kwargs: written.append(os.path.basename(path)) or _write_npy(path, arr)
+    monkeypatch.setattr(np, "save", save)  # conftest stubs both out
+    monkeypatch.setattr(os, "remove", os.unlink)
+    (tmp_path / config.self_consistency.sigma_iterates_subfolder_name).mkdir()
+    sigma = run()
+    assert [name for name in written if "sigma_dga" in name] == [f"sigma_dga_iteration_{i}.npy" for i in (1, 2, 3)]
+    assert np.array_equal(np.load(tmp_path / "sigma_dga.npy").reshape(sigma.mat.shape), sigma.mat)
 
 
 def test_prune_sigma_iterates_deletes_the_iterates_and_proposals_before_the_kept_iteration(monkeypatch, tmp_path):

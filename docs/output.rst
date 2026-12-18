@@ -324,7 +324,8 @@ separate momentum axes.
      - ``[nkx, nky, nkz, no, no, 2 niv]``
    * - ``Sigma_Iterates/sigma_dga_iteration_<i>.npy``
      - Self-energy after self-consistency iteration ``i`` (also read back when a run is resumed; with
-       ``save_sigma_iterates: False`` deleted, with their subfolder, once ``sigma_dga.npy`` is written)
+       ``save_sigma_iterates: False`` the last one is moved to ``sigma_dga.npy`` after the loop and the others are
+       deleted with their subfolder)
      - ``[nkx, nky, nkz, no, no, 2 niv]``
    * - | ``sigma_dga_interpolated``
        | ``_beta<b>_niv<n>.npy``

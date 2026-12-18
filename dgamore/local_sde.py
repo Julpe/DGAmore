@@ -16,6 +16,7 @@ functions implements the alternative ab-initio DGA formulation.
 import numpy as np
 
 import dgamore.config as config
+from dgamore import mpi_utils
 from dgamore.bubble_gen import BubbleGenerator
 from dgamore.greens_function import GreensFunction
 from dgamore.interaction import LocalInteraction
@@ -178,6 +179,45 @@ def _half_niw_bubble_and_w_dim(gamma_r: LocalFourPoint, gchi0: LocalFourPoint) -
     return chi0_mat, w_dim
 
 
+def _full_vertex_push_through_slice(
+    gamma_w: np.ndarray, chi0_w: np.ndarray, u_c: np.ndarray, niv_full: int
+) -> np.ndarray:
+    r"""
+    Returns one bosonic slice of the full vertex of :func:`_solve_full_vertex_push_through`.
+
+    :param gamma_w: The slice of the irreducible vertex in the compound pairing ``[o^2, 2 niv_core, o^2, 2 niv_core]``.
+    :param chi0_w: The slice of the bubble over :math:`\beta^2` in the compound pairing ``[2 niv_full, o^2, o^2]``.
+    :param u_c: The channel-projected interaction in the compound pairing ``[o^2, o^2]``.
+    :param niv_full: Number of positive fermionic frequencies of the summed index :math:`\nu`.
+    :return: The slice of the full vertex ``[o^2, 2 niv_full, o^2, 2 niv_core]``.
+    """
+    o2, nc = gamma_w.shape[:2]
+    nf, core = 2 * niv_full, slice(niv_full - nc // 2, niv_full + nc // 2)
+    r = o2 + o2 * nc
+    diag_r = np.arange(r)
+    chi0_core = chi0_w[core]
+    delta = gamma_w - u_c[:, None, :, None]
+
+    m = np.empty((r, r), dtype=DTYPE)
+    m[:o2, :o2] = u_c @ chi0_w.sum(axis=0)  # the shell enters only through this full-box bubble sum
+    m[:o2, o2:] = np.einsum("ja,vak->jkv", u_c, chi0_core, optimize=True).reshape(o2, o2 * nc)
+    d2 = np.einsum("jwav,vak->jwkv", delta, chi0_core, optimize=True)
+    m[o2:, :o2] = d2.sum(axis=-1).reshape(o2 * nc, o2)
+    m[o2:, o2:] = d2.reshape(o2 * nc, o2 * nc)
+    m[diag_r, diag_r] += 1.0
+
+    rhs = np.empty((r, o2 * nc), dtype=DTYPE)
+    rhs[:o2] = np.repeat(u_c, nc, axis=1)
+    rhs[o2:] = delta.reshape(o2 * nc, o2 * nc)
+    y = np.linalg.solve(m, rhs)
+
+    # expand L: the first block is nu-independent, the second one only corrects the core rows of nu
+    block = np.empty((o2, nf, o2, nc), dtype=DTYPE)
+    block[...] = y[:o2].reshape(o2, o2, nc)[:, None]
+    block[:, core] += y[o2:].reshape(o2, nc, o2, nc)
+    return block
+
+
 def _solve_full_vertex_push_through(
     gamma_r: LocalFourPoint, gchi0: LocalFourPoint, u_channel: LocalInteraction, beta: float, niv_full: int
 ) -> LocalFourPoint:
@@ -198,7 +238,8 @@ def _solve_full_vertex_push_through(
 
     replacing the :math:`O(N^3)` dense solve per :math:`\omega` by an :math:`O(r^3)` one. Only the core columns of
     :math:`R` are needed, since the free index :math:`\nu'` is kept on the core box; applying :math:`L` is a
-    :math:`\nu`-independent broadcast plus a scatter onto the core rows of :math:`\nu`.
+    :math:`\nu`-independent broadcast plus a scatter onto the core rows of :math:`\nu`. The bosonic slices are
+    spread over the serving ranks where there are some (see :func:`~dgamore.mpi_utils.map_slices`).
 
     :param gamma_r: The irreducible vertex :math:`\Gamma_{r}` on the core box.
     :param gchi0: The bare bubble :math:`\chi_0` on the ``niv_full`` box, fermionic axis taken on the diagonal.
@@ -210,43 +251,37 @@ def _solve_full_vertex_push_through(
     o = gamma_r.n_bands
     o2 = o * o
     nf, nc = 2 * niv_full, 2 * gamma_r.niv
-    core = slice(niv_full - gamma_r.niv, niv_full + gamma_r.niv)
 
     chi0_mat, w_dim = _half_niw_bubble_and_w_dim(gamma_r, gchi0)
     u_c = u_channel.mat.transpose(0, 1, 3, 2).reshape(o2, o2)
-
-    r = o2 + o2 * nc
-    diag_r = np.arange(r)
     out = np.empty((o, o, o, o, w_dim, nf, nc), dtype=DTYPE)
 
-    for iw in range(w_dim):
-        chi0_w = chi0_mat[..., iw, :].transpose(4, 0, 1, 3, 2).reshape(nf, o2, o2) / beta**2
-        chi0_core = chi0_w[core]
-        gamma_w = gamma_r.mat[..., iw, :, :].transpose(0, 1, 4, 3, 2, 5).reshape(o2, nc, o2, nc)
-        delta = gamma_w - u_c[:, None, :, None]
+    def slices():
+        """The arguments of one bosonic slice at a time."""
+        for iw in range(w_dim):
+            chi0_w = chi0_mat[..., iw, :].transpose(4, 0, 1, 3, 2).reshape(nf, o2, o2) / beta**2
+            yield gamma_r.mat[..., iw, :, :].transpose(0, 1, 4, 3, 2, 5).reshape(o2, nc, o2, nc), chi0_w, u_c, niv_full
 
-        m = np.empty((r, r), dtype=DTYPE)
-        m[:o2, :o2] = u_c @ chi0_w.sum(axis=0)  # the shell enters only through this full-box bubble sum
-        m[:o2, o2:] = np.einsum("ja,vak->jkv", u_c, chi0_core, optimize=True).reshape(o2, o2 * nc)
-        d2 = np.einsum("jwav,vak->jwkv", delta, chi0_core, optimize=True)
-        m[o2:, :o2] = d2.sum(axis=-1).reshape(o2 * nc, o2)
-        m[o2:, o2:] = d2.reshape(o2 * nc, o2 * nc)
-        m[diag_r, diag_r] += 1.0
-
-        rhs = np.empty((r, o2 * nc), dtype=DTYPE)
-        rhs[:o2] = np.repeat(u_c, nc, axis=1)
-        rhs[o2:] = delta.reshape(o2 * nc, o2 * nc)
-        y = np.linalg.solve(m, rhs)
-
-        # expand L: the first block is nu-independent, the second one only corrects the core rows of nu
-        block = np.empty((o2, nf, o2, nc), dtype=DTYPE)
-        block[...] = y[:o2].reshape(o2, o2, nc)[:, None]
-        block[:, core] += y[o2:].reshape(o2, nc, o2, nc)
+    for iw, block in enumerate(mpi_utils.map_slices(_full_vertex_push_through_slice, slices())):
         out[..., iw, :, :] = block.reshape(o, o, nf, o, o, nc).transpose(0, 1, 4, 3, 2, 5)
 
     return LocalFourPoint(
         out, gamma_r.channel, 1, 2, gamma_r.full_niw_range, gamma_r.full_niv_range, gamma_r.frequency_notation
     )
+
+
+def _full_vertex_dense_slice(gamma_w: np.ndarray, chi0_w: np.ndarray) -> np.ndarray:
+    r"""
+    Returns one bosonic slice of the full vertex of :func:`_solve_full_vertex_dense`.
+
+    :param gamma_w: The slice of the irreducible vertex in the compound pairing ``[o^2, 2 niv, o^2, 2 niv]``.
+    :param chi0_w: The slice of the bubble over :math:`\beta^2` in the compound pairing ``[2 niv, o^2, o^2]``.
+    :return: The slice of the full vertex as a compound matrix ``[2 niv o^2, 2 niv o^2]``.
+    """
+    n = gamma_w.shape[0] * gamma_w.shape[1]
+    a = np.einsum("vij,jvkl->ivkl", chi0_w, gamma_w, optimize=True).reshape(n, n)
+    a[np.arange(n), np.arange(n)] += 1.0
+    return np.linalg.solve(a.T, gamma_w.reshape(n, n).T).T
 
 
 def _solve_full_vertex_dense(gamma_r: LocalFourPoint, gchi0: LocalFourPoint, beta: float) -> LocalFourPoint:
@@ -255,7 +290,8 @@ def _solve_full_vertex_dense(gamma_r: LocalFourPoint, gchi0: LocalFourPoint, bet
     :math:`\omega`, for the shell-free case where the vertex already spans the full fermionic box.
 
     Used instead of :func:`_solve_full_vertex_push_through` when there is nothing to pad: the low-rank split of the
-    padded vertex is then no smaller than the compound dimension itself, so it would only add rounding.
+    padded vertex is then no smaller than the compound dimension itself, so it would only add rounding. The bosonic
+    slices are spread over the serving ranks where there are some (see :func:`~dgamore.mpi_utils.map_slices`).
 
     :param gamma_r: The irreducible vertex :math:`\Gamma_{r}`, spanning the full fermionic box.
     :param gchi0: The bare bubble :math:`\chi_0`, fermionic axis taken on the diagonal.
@@ -264,18 +300,17 @@ def _solve_full_vertex_dense(gamma_r: LocalFourPoint, gchi0: LocalFourPoint, bet
     """
     o = gamma_r.n_bands
     o2, nv = o * o, 2 * gamma_r.niv
-    n = o2 * nv
 
     chi0_mat, w_dim = _half_niw_bubble_and_w_dim(gamma_r, gchi0)
-    diag = np.arange(n)
     out = np.empty((o, o, o, o, w_dim, nv, nv), dtype=DTYPE)
 
-    for iw in range(w_dim):
-        gamma_w = gamma_r.mat[..., iw, :, :].transpose(0, 1, 4, 3, 2, 5).reshape(o2, nv, o2, nv)
-        chi0_w = chi0_mat[..., iw, :].transpose(4, 0, 1, 3, 2).reshape(nv, o2, o2) / beta**2
-        a = np.einsum("vij,jvkl->ivkl", chi0_w, gamma_w, optimize=True).reshape(n, n)
-        a[diag, diag] += 1.0
-        f = np.linalg.solve(a.T, gamma_w.reshape(n, n).T).T
+    def slices():
+        """The arguments of one bosonic slice at a time."""
+        for iw in range(w_dim):
+            chi0_w = chi0_mat[..., iw, :].transpose(4, 0, 1, 3, 2).reshape(nv, o2, o2) / beta**2
+            yield gamma_r.mat[..., iw, :, :].transpose(0, 1, 4, 3, 2, 5).reshape(o2, nv, o2, nv), chi0_w
+
+    for iw, f in enumerate(mpi_utils.map_slices(_full_vertex_dense_slice, slices())):
         out[..., iw, :, :] = f.reshape(o, o, nv, o, o, nv).transpose(0, 1, 4, 3, 2, 5)
 
     return LocalFourPoint(

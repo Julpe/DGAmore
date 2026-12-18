@@ -22,14 +22,16 @@ argument (read at call time by the callers), so monkeypatching ``mpi_utils.MAX_M
 chunked path.
 """
 
+import contextlib
 import contextvars
 import gc
+import itertools
 import os
 import pickle
 import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 
 import mpi4py.MPI as MPI
 import psutil
@@ -483,6 +485,74 @@ def recv_bytes(comm, source: int, base_tag: int = 0, limit: int = MAX_MPI_BYTES)
     for idx, (i, j) in enumerate(row_chunks(total, 1, 1, limit)):
         comm.Recv(buf[i:j], source=source, tag=base_tag + 1 + idx)
     return buf.tobytes()
+
+
+# the communicator whose other ranks are serving slice jobs; set on rank 0 within a served_slices block
+_serving = None
+
+
+def serve_slices(comm) -> None:
+    """
+    Runs the slice jobs that rank 0 hands out through :func:`map_slices` and returns each result to it, until rank 0
+    leaves its :func:`served_slices` block. Called by every rank but rank 0, which meanwhile runs a step that only it
+    holds the data for.
+
+    :param comm: The MPI communicator.
+    :return: None.
+    """
+    while (job := pickle.loads(recv_bytes(comm, 0))) is not None:
+        fn, args = job
+        send_bytes(comm, pickle.dumps(fn(*args), protocol=pickle.HIGHEST_PROTOCOL), 0)
+
+
+@contextlib.contextmanager
+def served_slices(comm) -> Iterator[None]:
+    """
+    Opens, on rank 0, a block within which :func:`map_slices` spreads its jobs over the ranks of ``comm``; every other
+    rank must be in :func:`serve_slices` meanwhile and is released from it when the block is left.
+
+    :param comm: The MPI communicator.
+    :return: The context manager of the block.
+    """
+    global _serving
+    _serving = comm
+    try:
+        yield
+    finally:
+        _serving = None
+        for dest in range(1, comm.size):
+            send_bytes(comm, pickle.dumps(None), dest)
+
+
+def map_slices(fn: Callable, jobs: Iterable[tuple], ranks: int | None = None) -> Iterator:
+    """
+    Yields ``fn(*job)`` for every job, in the order of the jobs. Within a :func:`served_slices` block the jobs are
+    drawn one round of one job per rank (of the first ``ranks`` ranks, if given) at a time: rank 0 keeps the first
+    of the round, every other job is drawn, pickled and sent on its own, and the round's results are yielded before
+    the next round is drawn. Rank 0 thus holds the arguments of its own job and of the one it is sending, and one
+    result, at a time, and a caller may overwrite a job's argument with its result. Outside such a block, or on a
+    single rank, every job runs on the calling rank. ``fn`` is a module-level function (it is pickled by reference)
+    that leaves its arguments unchanged.
+
+    :param fn: The function of one job.
+    :param jobs: The argument tuples of the jobs.
+    :param ranks: The largest number of ranks that take jobs; None for every rank.
+    :return: The iterator over the results.
+    """
+    comm, jobs = _serving, iter(jobs)
+    if comm is None or comm.size == 1:
+        yield from (fn(*job) for job in jobs)
+        return
+    width = comm.size if ranks is None else min(comm.size, ranks)
+    for own in jobs:
+        sent = 0
+        for sent, job in enumerate(itertools.islice(jobs, width - 1), start=1):
+            send_bytes(comm, pickle.dumps((fn, job), protocol=pickle.HIGHEST_PROTOCOL), sent)
+        job = None
+        yield fn(*own)
+        own = None
+        for source in range(1, sent + 1):
+            yield pickle.loads(recv_bytes(comm, source))
 
 
 # ====================================================================================================================

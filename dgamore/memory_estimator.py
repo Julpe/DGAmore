@@ -1091,8 +1091,9 @@ def estimate_peaks(
     larger of the second channel's inversions (three core blocks next to the first channel's outputs and its own
     generalized susceptibility) and its full vertex (next to both channels' irreducible vertices and generalized
     susceptibilities and the first full vertex), plus the orbital symmetrization's copy of one full vertex with
-    ``symmetrize_orbitals``. Every branch's baseline includes the per-rank :data:`RANK_BASELINE_BYTES` and the inputs
-    every rank copies (:func:`rank_input_bytes`), and every
+    ``symmetrize_orbitals``; on several ranks every rank holds one bosonic slice of the step's inversions and
+    full-vertex solves as a served job (see :func:`dgamore.mpi_utils.map_slices`). Every branch's baseline includes
+    the per-rank :data:`RANK_BASELINE_BYTES` and the inputs every rank copies (:func:`rank_input_bytes`), and every
     single-rank slot the full-grid non-local interaction (:func:`interaction_bytes`) rank 0 holds from the driver's
     build to the end of the Eliashberg solve, those of the loop's branches also its two real-space transforms of the
     Hartree-Fock terms.
@@ -1613,17 +1614,22 @@ def estimate_peaks(
             remote_single=sigma_shared,
         )
 
-    # Rank-0-serial local SDE (verify-only): the first channel's gamma, gchi and F (niv_full x niv_core) next to the
+    # Rank 0's local SDE (verify-only): the first channel's gamma, gchi and F (niv_full x niv_core) next to the
     # second's gchi plus three core blocks of its inversions, or next to its gamma, gchi and F (measured)
     l_core = _two_fermion_block(1, nb, wp, vc)
     f_full = _two_fermion_block(1, nb, wp, vf, vc)
     local_single = scale * max(4 * l_core + (3 if symmetrize_orbitals else 2) * f_full, 6 * l_core + f_full)
+    # One served bosonic slice on every rank (measured): a dense solve without a shell, else the push-through solve
+    # or its full-box block next to the pickled copy (the LAPACK calls of a complex64 slice run in complex128)
+    slice_core, slice_full = l_core // wp, f_full // wp
+    served = 14 * slice_core if vf == vc else max(18 * slice_core, 3 * slice_core + 2.5 * slice_full)
+    local_served = scale * served if n_ranks > 1 else 0.0
     peaks["local"] = BranchPeak(
         baseline=rank_base,
         giwk_shareable=0.0,
-        off_distributed=0.0,
+        off_distributed=local_served,
         off_single=local_single,
-        on_distributed=0.0,
+        on_distributed=local_served,
         on_single=local_single,
         remote_single=0.0,
     )

@@ -17,6 +17,7 @@ import numpy as np
 import scipy as sp
 
 import dgamore.mpi_utils as mpi_utils
+from dgamore import sde_kernels
 from dgamore.brillouin_zone import KGrid
 from dgamore.four_point import FourPoint
 from dgamore.greens_function import GreensFunction
@@ -397,7 +398,8 @@ class BubbleGenerator:
         the columns.
 
         :param out: The sums ``[n_R, n_c]`` of the components ``pairs``; written in place.
-        :param g_r: The real-space window of :math:`G`, ``[n_R, o^2, n_v]`` with the orbital pair flat.
+        :param g_r: The real-space window of :math:`G`, ``[n_R, o^2, n_v]`` with the orbital pair flat, or a view
+            of that shape of a frequency-first window.
         :param rev: The flat index of :math:`-\mathbf{R}` for every flat :math:`\mathbf{R}`.
         :param columns: The window indices of the summed frequencies :math:`\nu`, ascending.
         :param shift: The bosonic index of :math:`\omega`: the partner factor is read at ``columns - shift``.
@@ -507,9 +509,12 @@ class BubbleGenerator:
         r"""
         Distributed evaluation of :meth:`create_generalized_chi0_q_fft`: the flattened bosonic-fermionic
         frequency columns :math:`(\omega, \nu)` are split across the ranks, each rank runs the R-space multiply and
-        the full-grid in-place ``scipy.fft.ifftn`` (bit-identical to the rank-0 path) only for its columns, and the
+        the in-place inverse transform (the bits of the rank-0 path's ``scipy.fft.ifftn``) only for its columns, and the
         per-column irreducible-BZ results are ring-exchanged onto the irr-BZ q-distribution (at most the bytes the
-        former rank-0 scatter moved). The R-space Green's function is read from one per-node shared-memory window: per
+        former rank-0 scatter moved). The R-space Green's function is read from one per-node shared-memory window in
+        frequency-first layout, which the ranks of the node build in place (see
+        :func:`~dgamore.sde_kernels.build_rspace_giwk_window`), so neither a cut nor a transformed copy of ``giwk`` is
+        held and every factor is one contiguous slab of the window: per
         column a rank gathers its two factors orbital-major, :math:`G_{14}(\mathbf{R})` at :math:`\nu` and the partner
         :math:`G_{32}(-\mathbf{R})` at :math:`\nu - \omega` (the window at the reversed momenta, orbitals swapped), and
         multiplies and transforms the column in groups of orbital components of at most ``ROUND_BUFFER_BYTES`` (one
@@ -568,15 +573,9 @@ class BubbleGenerator:
         pi = BubbleGenerator._orbital_transpose_permutation(giwk, niv + niw, involution, mpi_dist_irrk.comm)
         components = None if pi is None else BubbleGenerator._independent_components(nb, pi)
 
-        def build_g_r() -> np.ndarray:
-            return giwk.cut_niv(niv + niw).fft(copy=False).decompress_q_dimension().mat
-
-        if node_comm is not None:
-            g_r_mat, g_r_win = mpi_utils.build_node_shared_array(node_comm, build_g_r)
-        else:
-            g_r_mat, g_r_win = build_g_r(), None
-
-        start = g_r_mat.shape[-1] // 2 - niv
+        # frequency-first [2 (niv + niw), n_R, o1, o2]: every rank of the node transforms its share in place
+        g_r_mat, g_r_win = sde_kernels.build_rspace_giwk_window(giwk, node_comm, niv + niw)
+        start = g_r_mat.shape[0] // 2 - niv
 
         my_q_slice = mpi_dist_irrk.slices[mpi_dist_irrk.comm.rank]
         my_nq = (my_q_slice.stop - my_q_slice.start) if my_q_slice is not None else 0
@@ -600,7 +599,7 @@ class BubbleGenerator:
         rev = BubbleGenerator._reversed_momenta(k_grid.nk)
         factors = np.empty((2, nb * nb, nk_tot), dtype=g_r_mat.dtype)
         gathered = [None]
-        g_flat = np.reshape(g_r_mat, (nk_tot, nb * nb, -1), copy=False)
+        g_slabs = np.reshape(g_r_mat, (-1, nk_tot, nb * nb), copy=False)
         pair_products = BubbleGenerator._pair_products(nb, None if components is None else components[0])
         summed = [None, None]
 
@@ -613,7 +612,7 @@ class BubbleGenerator:
                     if summed[1] is None:
                         summed[1] = np.empty((nk_tot, len(pair_products)), dtype=g_r_mat.dtype)
                     BubbleGenerator._sum_column_products(
-                        summed[1], g_flat, rev, start + pieces[iv], wn[iw], pair_products
+                        summed[1], np.moveaxis(g_slabs, 0, -1), rev, start + pieces[iv], wn[iw], pair_products
                     )
                     summed[0] = (iw, iv)
                 np.copyto(np.reshape(out, (nk_tot, -1), copy=False), summed[1][:, comps])
@@ -622,8 +621,8 @@ class BubbleGenerator:
             summed[1] = None
             iv += niv - n_keep - n_sum
             if gathered[0] != (iw, iv):
-                np.copyto(factors[0], g_r_mat[..., start + iv].reshape(nk_tot, nb * nb).T)
-                right = g_r_mat[..., start + iv - wn[iw]].reshape(nk_tot, nb * nb)
+                np.copyto(factors[0], g_slabs[start + iv].T)
+                right = g_slabs[start + iv - wn[iw]]
                 for pair, source in enumerate(swapped):
                     np.take(right[:, source], rev, out=factors[1, pair], mode="clip")
                 gathered[0] = (iw, iv)
@@ -698,7 +697,7 @@ class BubbleGenerator:
             BubbleGenerator._run_columns(
                 mpi_dist_irrk, k_grid, len(wn), vpos, 1, comp_shape, g_r_mat.dtype, fill, deliver, passed, group
             )
-        g_r_mat = None
+        g_r_mat = g_slabs = None
         if g_r_win is not None:
             node_comm.Barrier()
             g_r_win.Free()
@@ -871,6 +870,32 @@ class BubbleGenerator:
         return np.ravel_multi_index(tuple(-np.indices(nk).reshape(3, -1) % np.reshape(nk, (3, 1))), nk)
 
     @staticmethod
+    def _inverse_transform_rows(out: np.ndarray, k_grid: KGrid, box: tuple[slice, slice]) -> np.ndarray:
+        r"""
+        Returns the irreducible-BZ rows of the inverse Fourier transform of full-grid columns over the momentum axes,
+        with the bits of the in-place ``scipy.fft.ifftn`` over x, y and z. That transform runs axis by axis, every line
+        on its own, and scales the lines of its first axis; here the x lines are transformed and scaled alike, then
+        only the y lines of the x planes and the z lines of the x planes and y rows that hold irreducible momenta, so
+        every other line of the last two passes is skipped.
+
+        :param out: The columns ``[x, y, z, n_c]``; overwritten, outside the box with unfinished lines.
+        :param k_grid: The momentum grid carrying the irreducible representatives.
+        :param box: The slices of the x and of the y axis that hold every irreducible momentum (see
+            :meth:`~dgamore.brillouin_zone.KGrid.irreducible_box`).
+        :return: The rows ``[nk_irr, n_c]`` of the transform (a copy).
+        """
+        planes = out[box[0]]
+        passes = [(0, out), (1, planes)] + [(2, out[ix : ix + 1, box[1]]) for ix in range(box[0].start, box[0].stop)]
+        for axis, part in passes:
+            transformed = sp.fft.ifft(part, axis=axis, overwrite_x=True, norm="forward")
+            if not np.shares_memory(transformed, part):
+                part[...] = transformed
+            if axis == 0:
+                # the factor of the whole transform, on both parts of every value as scipy.fft applies it
+                planes.view(out.real.dtype)[...] *= out.real.dtype.type(1 / np.longdouble(k_grid.nk_tot))
+        return out.reshape(k_grid.nk_tot, -1)[k_grid.irrk_ind]
+
+    @staticmethod
     def _run_columns(
         mpi_dist_irrk: MpiDistributor,
         k_grid: KGrid,
@@ -890,10 +915,12 @@ class BubbleGenerator:
         processed in rounds, round-major: a round takes the next ``size * sub_cols`` positions of the column list, rank
         ``k`` the ``k``-th run of ``sub_cols`` of them. Per round, part and column the flat orbital components run in
         groups of at most ``group``: ``fill(out, part, iw, iv, comps)`` writes the R-space products of the components
-        ``comps`` (a slice of the flat components) into one full-grid buffer ``out`` ``[x, y, z, n]``, the in-place
-        ``scipy.fft.ifftn`` transforms them and their irreducible-BZ rows are kept, so a rank holds one group of one
-        column at a time. The rows of all parts are ring-exchanged onto the irr-BZ q-distribution, one rank distance in
-        flight per rank, and handed to ``deliver(where, block)``, ``block = [q, *comp_shape, n_parts, n]`` holding
+        ``comps`` (a slice of the flat components) into one full-grid buffer ``out`` ``[x, y, z, n]``, they are
+        transformed in place with the bits of ``scipy.fft.ifftn``, on a grid with symmetries only along the lines
+        that reach an irreducible momentum (see :meth:`_inverse_transform_rows`), and their irreducible-BZ rows are
+        kept, so a rank holds one group of one column at a time. The rows of all parts are ring-exchanged onto the
+        irr-BZ q-distribution, one rank distance in flight per rank, and handed to ``deliver(where, block)``,
+        ``block = [q, *comp_shape, n_parts, n]`` holding
         this rank's momenta of the ``n`` flat columns ``where`` (a slice, or an index array with
         ``columns``). With one column per round the ring's consecutive sources hold consecutive columns, so their
         blocks are staged and handed over together, up to ``DELIVER_BATCH_BYTES`` per call. A round holds at most
@@ -998,6 +1025,9 @@ class BubbleGenerator:
         join = None
         group = n_comp if group is None else max(1, min(n_comp, group))
         buf = np.empty(nk_tot * group, dtype=dtype)
+        box = k_grid.irreducible_box()
+        # a grid whose irreducible momenta fill every x plane and y row is transformed whole
+        boxed = (box[0].stop - box[0].start, box[1].stop - box[1].start) != tuple(k_grid.nk[:2])
         for rnd in range(n_rounds):
             c0, c1 = round_cols(rank, rnd)
             n_mine = max(0, c1 - c0)
@@ -1011,9 +1041,12 @@ class BubbleGenerator:
                             comps = slice(g0, min(n_comp, g0 + group))
                             out = buf[: nk_tot * (comps.stop - g0)].reshape(*k_grid.nk, comps.stop - g0)
                             fill(out, part, iw, iv, comps)
-                            # scipy.fft keeps complex64 in place; numpy.fft would upcast to complex128
-                            transformed = sp.fft.ifftn(out, axes=(0, 1, 2), overwrite_x=True)
-                            rows = transformed.reshape(nk_tot, -1)[k_grid.irrk_ind]
+                            if boxed:
+                                rows = BubbleGenerator._inverse_transform_rows(out, k_grid, box)
+                            else:
+                                # scipy.fft keeps complex64 in place; numpy.fft would upcast to complex128
+                                transformed = sp.fft.ifftn(out, axes=(0, 1, 2), overwrite_x=True)
+                                rows = transformed.reshape(nk_tot, -1)[k_grid.irrk_ind]
                             chunk_irr[:, comps, part * n_mine + col - c0] = rows
                             transformed = rows = None
                 chunk_irr = chunk_irr.reshape(nk_irr, *comp_shape, n_parts * n_mine)

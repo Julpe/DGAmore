@@ -9,11 +9,13 @@ from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
+from dgamore import mpi_utils
 from dgamore.interaction import LocalInteraction, Interaction
 from dgamore.local_four_point import LocalFourPoint
 import numpy as np
 
 from dgamore.n_point_base import FrequencyNotation, SpinChannel
+from tests.conftest import run_parallel
 
 
 @pytest.mark.parametrize("n", [1, 2, 3])
@@ -1547,6 +1549,22 @@ def test_invert_two_vn_matches_the_stacked_compound_inverse_bit_for_bit(frequenc
     ref.to_full_indices()
     out = obj.invert()
     assert np.array_equal(out.mat, ref.mat) and out.mat.strides == ref.mat.strides
+
+
+@pytest.mark.parametrize("size", [2, 3])
+def test_invert_two_vn_on_serving_ranks_gives_the_bits_of_the_inverse_on_one_rank(size):
+    """Spread over the ranks one bosonic slice each, the compound inverse is the one a single rank computes."""
+    rng = np.random.default_rng(32)
+    shape = (2, 2, 2, 2, 5, 6, 6)
+    obj = LocalFourPoint(rng.standard_normal(shape) + 1j * rng.standard_normal(shape), SpinChannel.DENS, 1, 2, False)
+
+    def fn(comm, rank):
+        if rank:
+            return mpi_utils.serve_slices(comm)
+        with mpi_utils.served_slices(comm):
+            return obj.invert()
+
+    assert np.array_equal(run_parallel(size, fn)[1][0].mat, obj.invert().mat)
 
 
 def test_invert_two_vn_allocates_no_stacked_inverse_next_to_its_input():

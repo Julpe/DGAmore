@@ -21,6 +21,7 @@ from scipy.interpolate import PchipInterpolator, interp1d
 
 from dgamore import symmetry_reduction
 from dgamore.matsubara_frequencies import MFHelper
+from dgamore.mpi_utils import MpiDistributor
 from dgamore.two_point import TwoPoint
 
 
@@ -517,7 +518,9 @@ class SelfEnergy(TwoPoint):
             poly_mat, copy.nq, copy.full_niv_range, copy.has_compressed_q_dimension, False, beta=copy._beta
         ).to_full_niv_range()
 
-    def interpolate(self, beta_target: float, niv_target: int, niv_linear: int = 4) -> "SelfEnergy":
+    def interpolate(
+        self, beta_target: float, niv_target: int, niv_linear: int = 4, dist: MpiDistributor | None = None
+    ) -> "SelfEnergy | None":
         r"""
         Re-grids the self-energy from its own inverse temperature :math:`\beta` (``self._beta``) to ``beta_target``.
         Only the last (frequency) axis is interpolated.
@@ -535,7 +538,11 @@ class SelfEnergy(TwoPoint):
         :param beta_target: Inverse temperature :math:`\beta` of the target grid.
         :param niv_target: Number of positive fermionic frequencies of the target grid.
         :param niv_linear: Number of innermost positive source frequencies interpolated linearly (PCHIP above).
-        :return: A new :class:`SelfEnergy` on the target frequency grid (half niv range flag set to full on output).
+        :param dist: Distributor of the momenta over the ranks, for an object that holds this rank's share of them on
+            a compressed momentum axis: rank 0 gathers the re-gridded shares (collective). None for an object that
+            holds every momentum.
+        :return: A new :class:`SelfEnergy` on the target frequency grid (half niv range flag set to full on output);
+            with ``dist`` the one of all momenta on rank 0 and ``None`` on the other ranks.
         """
         vn_in = MFHelper.vn(self.niv, float(self._beta))
         vn_out = MFHelper.vn(niv_target, float(beta_target))
@@ -578,6 +585,11 @@ class SelfEnergy(TwoPoint):
             im_b = PchipInterpolator(vn_in[branch], self.mat[..., branch].imag, axis=-1, extrapolate=True)(vn_out[mask])
             sigma_out[..., mask] = re_b + 1j * im_b
 
+        if dist is not None:
+            # gathered in the storage precision, which the result is cast to anyway
+            sigma_out = dist.gather(sigma_out.astype(self.mat.dtype, copy=False))
+            if sigma_out is None:
+                return None
         return SelfEnergy(sigma_out, self.nq, False, self.has_compressed_q_dimension, True, beta=beta_target)
 
     def pole_fit_mask(self) -> np.ndarray:
@@ -671,13 +683,13 @@ class SelfEnergy(TwoPoint):
     def _estimate_niv_core(self, err: float = 1e-5):
         """
         Estimates the core frequency box as the smallest frequency beyond which the k-averaged self-energy (real and
-        imaginary parts, over all orbital pairs) lies within ``err`` of its analytic asymptotic tail. The result is
-        clamped from below by ``self._niv_core_min``.
+        imaginary parts, over all orbital pairs) lies within ``err`` of its analytic asymptotic tail. The tail has no
+        momentum dependence and is built for one momentum. The result is clamped from below by ``self._niv_core_min``.
 
         :param err: Absolute tolerance for the deviation between the self-energy and its asymptotic tail.
         :return: The estimated number of positive core frequencies.
         """
-        asympt = self._get_asympt(niv=self.niv, n_min=0)
+        asympt = self._get_asympt(niv=self.niv, n_min=0, nq=(1, 1, 1))
 
         max_ind_real = 0
         max_ind_imag = 0
@@ -696,22 +708,24 @@ class SelfEnergy(TwoPoint):
             return self._niv_core_min
         return niv_core
 
-    def _get_asympt(self, niv: int, n_min: int = None) -> "SelfEnergy":
+    def _get_asympt(self, niv: int, n_min: int = None, nq: tuple[int, int, int] | None = None) -> "SelfEnergy":
         r"""
         Builds the analytic high-frequency tail :math:`\Sigma_\infty - \Sigma_1/(\imath\nu)` from the fitted moments
         over the requested frequency range. Intended to be padded onto the self-energy as a shell, not used on its own.
 
         :param niv: Number of positive fermionic frequencies in the returned tail.
         :param n_min: Frequency-index offset (shift) of the first returned frequency; defaults to ``self.niv``.
+        :param nq: Momentum grid the tail is repeated on; defaults to the grid of this object.
         :return: A :class:`SelfEnergy` containing only the asymptotic tail.
         """
         if n_min is None:
             n_min = self.niv
+        nq = self.nq if nq is None else nq
         iv_asympt = 1j * MFHelper.vn(niv, self._beta, shift=n_min)[None, None, ...]
         asympt = (self._smom0[..., None] - 1.0 / iv_asympt * self._smom1[..., None])[None, None, None, ...] * np.ones(
-            self.nq
+            nq
         )[..., None, None, None]
-        return SelfEnergy(asympt, self.nq, beta=self._beta)
+        return SelfEnergy(asympt, nq, beta=self._beta)
 
     @staticmethod
     def load(

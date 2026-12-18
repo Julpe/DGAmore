@@ -14,6 +14,7 @@ matrix layout used for inversion and matrix products. Notation mirrors the thesi
 
 import numpy as np
 
+from dgamore import mpi_utils
 from dgamore.interaction import LocalInteraction, Interaction
 from dgamore.local_n_point import LocalNPoint
 from dgamore.matsubara_frequencies import MFHelper
@@ -375,7 +376,8 @@ class LocalFourPoint(LocalNPoint, IHaveChannel):
         dimension** (the inverse of a block-diagonal matrix is block-diagonal); the former route diagonally
         extended it and dense-inverted the whole compound matrix - :math:`(2 n_{\nu})^2` more flops and a full
         two-fermion block for the same information. Otherwise the compound matrix is inverted one bosonic slice at a
-        time into its own array, so no stacked inverse and its workspace are allocated next to it. With
+        time into its own array, so no stacked inverse and its workspace are allocated next to it; the slices are
+        spread over the serving ranks where there are some (see :func:`~dgamore.mpi_utils.map_slices`). With
         ``copy=False`` that array is the object's own one whenever the compound layout is a view of it (a read-only
         array is copied first), so an object sharing it sees the inverse, as for every in-place transformation.
 
@@ -401,8 +403,9 @@ class LocalFourPoint(LocalNPoint, IHaveChannel):
         if not self.mat.flags.writeable:  # the compound layout is a view of a read-only array (window, mmap)
             self.mat = self.mat.copy()
         # per slice in place: a stacked np.linalg.inv peaks at about four times its input
-        for iw in range(self.current_shape[0]):
-            self.mat[iw] = np.linalg.inv(self.mat[iw])
+        slices = ((self.mat[iw],) for iw in range(self.current_shape[0]))
+        for iw, inverse in enumerate(mpi_utils.map_slices(np.linalg.inv, slices)):
+            self.mat[iw] = inverse
         return self.to_full_indices()
 
     def get_core_from_shell_inversion(self, coupling: "LocalInteraction", niv_core: int = -1) -> "LocalFourPoint":

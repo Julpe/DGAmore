@@ -14,6 +14,7 @@ import dgamore.brillouin_zone as brillouin_zone
 import dgamore.bubble_gen as bubble_gen
 import dgamore.config as config
 import dgamore.eliashberg_solver as eliashberg_solver
+import dgamore.local_sde as local_sde
 import dgamore.memory_estimator as memory_estimator
 import dgamore.sde_kernels as sde_kernels
 import dgamore.symmetry_reduction as symmetry_reduction
@@ -58,6 +59,7 @@ from dgamore.memory_estimator import (
     rank_tasks,
     sde_unfold_batch,
 )
+from dgamore import mpi_utils
 from dgamore.mpi_utils import MpiDistributor
 from dgamore.n_point_base import DTYPE, SpinChannel
 from tests.conftest import FAKE_MPI, traced_peak
@@ -951,7 +953,7 @@ def test_save_pairing_vertex_enters_the_single_rank_gather_peak():
 def test_local_step_is_flagless_single_rank_and_band_heavy(niv_full, symmetrize):
     """The local branch is verify-only, rank-independent and nb^4-heavy: the larger of the inversion and F phases."""
     bp = _peaks(niv_full=niv_full, symmetrize_orbitals=symmetrize)["local"]
-    assert bp.baseline == pytest.approx(_rank_base(BASE)) and bp.giwk_shareable == 0.0 and bp.off_distributed == 0.0
+    assert bp.baseline == pytest.approx(_rank_base(BASE)) and bp.giwk_shareable == 0.0
     assert bp.off_single == bp.on_single > 0.0
     assert _peaks(n_ranks=16, niv_full=niv_full, symmetrize_orbitals=symmetrize)["local"].off_single == bp.off_single
     two_bands = _peaks(n_bands=2, niv_full=niv_full, symmetrize_orbitals=symmetrize)["local"].off_single
@@ -960,6 +962,52 @@ def test_local_step_is_flagless_single_rank_and_band_heavy(niv_full, symmetrize)
     l_core, f_full = wp * vc * vc, wp * vf * vc
     expected = SCALE * max(4 * l_core + (3 if symmetrize else 2) * f_full, 6 * l_core + f_full) + _v_single(BASE)
     assert bp.off_single == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("niv_full", [30, 40, 400])
+def test_local_step_counts_one_served_slice_job_on_every_rank_of_a_multi_rank_run(niv_full):
+    """Every rank of a multi-rank run holds one served job of the local step: a dense slice or a push-through one."""
+    bp = _peaks(niv_full=niv_full)["local"]
+    core, full = (2 * BASE["niv_core"]) ** 2, 2 * niv_full * 2 * BASE["niv_core"]
+    served = 14 * core if niv_full == BASE["niv_core"] else max(18 * core, 3 * core + 2.5 * full)
+    assert bp.off_distributed == bp.on_distributed == pytest.approx(SCALE * served)
+    assert (
+        bp.remote_single == 0.0 and _peaks(niv_full=niv_full, n_bands=2)["local"].off_distributed == 16 * SCALE * served
+    )
+    assert _peaks(niv_full=niv_full, n_ranks=1)["local"].off_distributed == 0.0
+
+
+@pytest.mark.parametrize("niv_full", [16, 40, 176])
+def test_local_step_share_of_a_rank_bounds_the_traced_peak_of_a_served_slice_job(niv_full, monkeypatch):
+    """A job of the local step, unpickled, solved and pickled again as a serving rank does, stays within the share."""
+    o, niv_core, rng, jobs = 2, 16, np.random.default_rng(5), {}
+    monkeypatch.setattr(config.sys, "beta", 3.0)
+    monkeypatch.setattr(config.box, "niv_core", niv_core)
+    monkeypatch.setattr(config.box, "niv_full", niv_full)
+    gamma = (rng.standard_normal((o,) * 4 + (2, 2 * niv_core, 2 * niv_core)) + 0j).astype(DTYPE)
+    gamma_r = LocalFourPoint(gamma, SpinChannel.DENS, 1, 2, False, True)
+    chi0 = (
+        0.1 * rng.standard_normal((o,) * 4 + (2, 2 * niv_full)) + 3.0 * np.eye(o * o).reshape((o,) * 4 + (1, 1))
+    ).astype(DTYPE)
+    gchi0 = LocalFourPoint(chi0, SpinChannel.NONE, num_vn_dimensions=1, full_niw_range=False)
+    u_loc = LocalInteraction(rng.standard_normal((o,) * 4).astype(DTYPE), SpinChannel.NONE)
+
+    def record(fn, slices):
+        slices = list(slices)
+        jobs.setdefault(fn, pickle.dumps((fn, slices[0]), protocol=pickle.HIGHEST_PROTOCOL))
+        return [fn(*job) for job in slices]
+
+    monkeypatch.setattr(mpi_utils, "map_slices", record)
+    gamma_r.copy().invert()
+    local_sde.create_full_vertex_from_gamma(gamma_r, gchi0, u_loc)
+    share = _peaks(n_bands=o, niw_core=1, niv_core=niv_core, niv_full=niv_full)["local"].off_distributed
+
+    def serve(payload):
+        fn, job = pickle.loads(payload)
+        return pickle.dumps(fn(*job), protocol=pickle.HIGHEST_PROTOCOL)
+
+    peaks = [traced_peak(lambda: serve(payload))[1] for payload in jobs.values()]
+    assert len(peaks) == 2 and 0.85 * share < max(peaks) <= share
 
 
 def test_dynamic_chunk_budget_scales_floors_and_caps():

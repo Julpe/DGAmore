@@ -15,6 +15,7 @@ sums are used so the finite Matsubara box does not bias the energies/filling.
 from collections.abc import Iterator
 
 import numpy as np
+from mpi4py import MPI
 from scipy import optimize as opt
 
 from dgamore.matsubara_frequencies import MFHelper
@@ -466,6 +467,52 @@ class GreensFunction(TwoPoint):
             block = orbital_block(inverse, orbitals, frequency_last=True)
             mat[..., start:stop] = block
             np.conjugate(block[..., ::-1].swapaxes(-3, -2), out=mat[..., 2 * niv - stop : 2 * niv - start])
+        return GreensFunction(
+            mat, siw, ek, siw.full_niv_range, False, False, nk=ek.shape[:3], beta=beta, mu=mu, orbitals=orbitals
+        )
+
+    @staticmethod
+    def get_g_full_on_root(
+        comm: MPI.Comm,
+        siw: SelfEnergy | None,
+        mu: float,
+        ek: np.ndarray,
+        beta: float,
+        orbitals: np.ndarray | None = None,
+    ) -> "GreensFunction | None":
+        r"""
+        Builds :meth:`get_g_full` on rank 0 from a momentum-dependent self-energy that only rank 0 holds: its momenta
+        are scattered over the ranks, every rank inverts the Dyson matrix of its share, and rank 0 gathers the shares
+        straight into the result. The inversion is per momentum and frequency, so the result has the bits of the build
+        on one rank; beside the result, rank 0 holds its own share. Collective over ``comm``.
+
+        :param comm: The MPI communicator.
+        :param siw: The :class:`SelfEnergy` :math:`\Sigma` on the full Brillouin zone and the full frequency range, on
+            rank 0; not read on the other ranks.
+        :param mu: Chemical potential :math:`\mu`.
+        :param ek: Band dispersion :math:`\varepsilon(\mathbf{k})`, on every rank.
+        :param beta: Inverse temperature :math:`\beta`.
+        :param orbitals: Indices of the orbitals of the dispersion the self-energy acts on (the correlated orbitals);
+            None when it acts on every orbital.
+        :return: The momentum-dependent :class:`GreensFunction` on rank 0 (filling not recomputed), ``None`` elsewhere.
+        """
+        nk_tot, n_orb = int(np.prod(ek.shape[:3])), ek.shape[-1]
+        dist = MpiDistributor(nk_tot, comm)
+        sigma_rows = dist.scatter(siw.mat.reshape(nk_tot, *siw.mat.shape[-3:]) if dist.is_root else None)
+        rows = np.empty_like(sigma_rows)
+        if dist.my_size:
+            GreensFunction.get_g_full(
+                SelfEnergy(sigma_rows, (dist.my_size, 1, 1), True, True, calc_smom=False, beta=beta),
+                mu,
+                ek.reshape(nk_tot, n_orb, n_orb)[dist.my_slice].reshape(dist.my_size, 1, 1, n_orb, n_orb),
+                beta,
+                orbitals,
+                out=rows.reshape(dist.my_size, 1, 1, *rows.shape[1:]),
+            )
+        mat = dist.gather(rows)
+        if not dist.is_root:
+            return None
+        mat = mat.reshape(*ek.shape[:3], *mat.shape[1:])
         return GreensFunction(
             mat, siw, ek, siw.full_niv_range, False, False, nk=ek.shape[:3], beta=beta, mu=mu, orbitals=orbitals
         )

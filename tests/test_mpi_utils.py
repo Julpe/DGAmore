@@ -4,6 +4,7 @@
 # DGAmore - Multi-Orbital Ladder Dynamical Vertex Approximation (LDGA) &
 #           Eliashberg Equation Solver for Strongly Correlated Electron Systems
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -816,6 +817,67 @@ def test_bcast_rows_into_fills_view():
     _, res = run_parallel(3, fn)
     for r in range(3):
         assert np.array_equal(res[r], arr)
+
+
+def _doubled_with_its_thread(x):
+    """Returns the doubled array and the name of the thread, that is the fake rank, that computed it."""
+    return 2 * x, threading.current_thread().name
+
+
+@pytest.mark.parametrize("size", [1, 2, 4])
+def test_map_slices_spreads_the_jobs_over_the_serving_ranks_and_yields_them_in_order(size):
+    """Each rank computes every size-th job while rank 0 holds the block open; the results come in job order."""
+    jobs = [(np.full(3, i),) for i in range(7)]
+
+    def fn(comm, rank):
+        if rank:
+            return mu.serve_slices(comm)
+        with mu.served_slices(comm):
+            return list(mu.map_slices(_doubled_with_its_thread, jobs))
+
+    results = run_parallel(size, fn)[1][0]
+    assert all(np.array_equal(out, 2 * job[0]) for (out, _), job in zip(results, jobs, strict=True))
+    assert [name for _, name in results] == [f"rank{i % size}" for i in range(7)]
+
+
+def test_map_slices_keeps_its_jobs_to_the_first_ranks_it_is_capped_at():
+    """Capped at two ranks, rank 0 and rank 1 take the jobs in turn and the other serving ranks none."""
+    jobs = [(np.full(3, i),) for i in range(5)]
+
+    def fn(comm, rank):
+        if rank:
+            return mu.serve_slices(comm)
+        with mu.served_slices(comm):
+            return list(mu.map_slices(_doubled_with_its_thread, jobs, ranks=2))
+
+    results = run_parallel(4, fn)[1][0]
+    assert all(np.array_equal(out, 2 * job[0]) for (out, _), job in zip(results, jobs, strict=True))
+    assert [name for _, name in results] == ["rank0", "rank1", "rank0", "rank1", "rank0"]
+
+
+def test_map_slices_runs_its_jobs_where_it_is_called_outside_a_served_block():
+    """Without serving ranks every job runs on the calling rank, in order."""
+    results = list(mu.map_slices(_doubled_with_its_thread, [(np.arange(2),), (np.arange(3),)]))
+    assert [name for _, name in results] == [threading.current_thread().name] * 2
+    assert np.array_equal(results[1][0], [0, 2, 4])
+
+
+def test_map_slices_draws_one_job_per_rank_before_it_yields_their_results():
+    """Rank 0 holds one round of jobs at a time, so a caller may overwrite a job's input with its result."""
+    drawn = []
+
+    def jobs():
+        for i in range(5):
+            drawn.append(i)
+            yield (np.full(2, i),)
+
+    def fn(comm, rank):
+        if rank:
+            return mu.serve_slices(comm)
+        with mu.served_slices(comm):
+            return [len(drawn) for _ in mu.map_slices(_doubled_with_its_thread, jobs())]
+
+    assert run_parallel(2, fn)[1][0] == [2, 2, 4, 4, 5]
 
 
 def test_send_recv_bytes_roundtrip_multichunk():

@@ -36,6 +36,31 @@ def flush_and_drop(path: str) -> None:
         os.close(fd)
 
 
+# bytes of one block in which a non-contiguous array is written
+SAVE_BLOCK_BYTES = 1 << 24
+
+
+def save_strided(path: str, mat: np.ndarray) -> None:
+    """
+    Writes an array that is neither C- nor F-contiguous as the ``.npy`` file ``np.save`` gives for it, in contiguous
+    blocks of :data:`SAVE_BLOCK_BYTES` (``np.save`` writes such an array to a file element by element).
+
+    :param path: Path of the file.
+    :param mat: The array.
+    :return: None.
+    """
+    blocks = np.nditer(
+        mat,
+        flags=["external_loop", "buffered", "zerosize_ok"],
+        buffersize=max(SAVE_BLOCK_BYTES // mat.itemsize, 1),
+        order="C",
+    )
+    with open(path, "wb") as file:
+        np.lib.format.write_array_header_1_0(file, np.lib.format.header_data_from_array_1_0(mat))
+        for block in blocks:
+            file.write(block)
+
+
 class LocalNPoint(IHaveMat):
     """
     Base class for all (Local)NPoint objects, such as the (Full/Irreducible) Vertex functions, Susceptibilities,
@@ -640,7 +665,8 @@ class LocalNPoint(IHaveMat):
         Saves the content of the matrix to a numpy file. Always saves the half (positive) niw range to save storage
         space, written from a view, so the object itself is left unchanged.
         With ``niv_cut`` only that many fermionic frequencies per sign are written, the file then holding what
-        :meth:`cut_niv` would give; the window is written from a view, so no cut copy is made. The file is forced to
+        :meth:`cut_niv` would give; the window is written from a view, so no cut copy is made. A matrix that is not
+        contiguous, such a window among them, is written in blocks (see :func:`save_strided`). The file is forced to
         disk and dropped from the page cache right away (see :func:`flush_and_drop`), so the dumps of a rank never
         accumulate as dirty page cache next to its arrays.
 
@@ -651,7 +677,11 @@ class LocalNPoint(IHaveMat):
         """
         path = os.path.join(output_dir, f"{name}.npy")
         mat = self._half_niw_view().mat
-        np.save(path, mat if niv_cut is None else mat[self._vn_window(niv_cut)], allow_pickle=False)
+        mat = mat if niv_cut is None else mat[self._vn_window(niv_cut)]
+        if mat.flags.c_contiguous or mat.flags.f_contiguous:
+            np.save(path, mat, allow_pickle=False)
+        else:
+            save_strided(path, mat)
         flush_and_drop(path)
 
     def _symmetrize_orbitals(self, orbitals: list | np.ndarray, orbital_axes: tuple):

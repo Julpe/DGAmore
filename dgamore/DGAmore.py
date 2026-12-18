@@ -121,9 +121,10 @@ def run_dga_routine(comm: MPI.Comm) -> int:
     logger.info(f"Running on {str(comm.size)} {"process" if comm.size == 1 else "processes"}.")
 
     if comm.rank == 0:
-        g_dmft_per_ineq, sigma_dmft_per_ineq, g2_dens_per_ineq, g2_magn_per_ineq = (
-            dga_io.load_from_dmft_file_and_update_config()
-        )
+        with mpi_utils.served_slices(comm):  # leaving the block releases the other ranks
+            g_dmft_per_ineq, sigma_dmft_per_ineq, g2_dens_per_ineq, g2_magn_per_ineq = (
+                dga_io.load_from_dmft_file_and_update_config()
+            )
         if config.eliashberg.perform_eliashberg:
             eliashberg_solver.start_rank_file_watchdog()
         # rank 0 alone evaluates e(k) (cached in the Hamiltonian) and the auto symmetries; the broadcast below ships
@@ -138,6 +139,8 @@ def run_dga_routine(comm: MPI.Comm) -> int:
                 config.lattice.hamiltonian.get_vq(config.lattice.k_grid).mat,
             )
     else:
+        # rank 0 alone loads the DMFT input; the other ranks read bosonic frequencies of the two-particle file for it
+        mpi_utils.serve_slices(comm)
         g_dmft_per_ineq, sigma_dmft_per_ineq, g2_dens_per_ineq, g2_magn_per_ineq = None, None, None, None
 
     if comm.size > 1:
@@ -226,6 +229,9 @@ def run_dga_routine(comm: MPI.Comm) -> int:
     # rank 0 alone holds the full-grid interaction; the other ranks receive their irreducible momenta from it
     v_nonloc = config.lattice.hamiltonian.get_vq(config.lattice.k_grid) if comm.rank == 0 else None
 
+    if comm.rank != 0:
+        # rank 0 alone holds the two-particle input; the other ranks take bosonic slices of its local step
+        mpi_utils.serve_slices(comm)
     if comm.rank == 0:
         sigma_loc_full, sigma_dmft_full, g_dmft_full = (None,) * 3
         offsets = []
@@ -297,25 +303,28 @@ def run_dga_routine(comm: MPI.Comm) -> int:
             logger.info(f"Plotted g2 (dens) and g2 (magn).")
 
         per_ineq = [[] for _ in range(11)]
-        for ineq in range(1, config.dmft.n_ineq + 1):
-            k = first_block[ineq]
-            n_start = offsets[k]
-            n_end = n_start + config.dmft.n_bands_per_ineq[ineq - 1]
+        with mpi_utils.served_slices(comm):  # leaving the block releases the other ranks
+            for ineq in range(1, config.dmft.n_ineq + 1):
+                k = first_block[ineq]
+                n_start = offsets[k]
+                n_end = n_start + config.dmft.n_bands_per_ineq[ineq - 1]
 
-            config.sys.occ_dmft = config.sys.occ_dmft_per_ineq[ineq - 1]
+                config.sys.occ_dmft = config.sys.occ_dmft_per_ineq[ineq - 1]
 
-            u_loc_ineq = LocalInteraction(u_loc.mat[n_start:n_end, n_start:n_end, n_start:n_end, n_start:n_end].copy())
+                u_loc_ineq = LocalInteraction(
+                    u_loc.mat[n_start:n_end, n_start:n_end, n_start:n_end, n_start:n_end].copy()
+                )
 
-            logger.info(f"Starting local Schwinger-Dyson equation (SDE) for atom {ineq}.")
+                logger.info(f"Starting local Schwinger-Dyson equation (SDE) for atom {ineq}.")
 
-            outputs = local_sde.perform_local_schwinger_dyson(
-                g_dmft_per_ineq[ineq - 1], g2_dens_per_ineq[ineq - 1], g2_magn_per_ineq[ineq - 1], u_loc_ineq
-            )
-            for obj_per_ineq, obj in zip(per_ineq, outputs, strict=True):
-                obj_per_ineq.append(obj)
-            del outputs, obj
+                outputs = local_sde.perform_local_schwinger_dyson(
+                    g_dmft_per_ineq[ineq - 1], g2_dens_per_ineq[ineq - 1], g2_magn_per_ineq[ineq - 1], u_loc_ineq
+                )
+                for obj_per_ineq, obj in zip(per_ineq, outputs, strict=True):
+                    obj_per_ineq.append(obj)
+                del outputs, obj
 
-            logger.info(f"Local Schwinger-Dyson equation (SDE) for atom {ineq} done.")
+                logger.info(f"Local Schwinger-Dyson equation (SDE) for atom {ineq} done.")
 
         # the g2 arrays now hold the generalized susceptibilities
         del g2_dens_per_ineq, g2_magn_per_ineq
@@ -491,11 +500,10 @@ def run_dga_routine(comm: MPI.Comm) -> int:
     del sigma_dmft_full, sigma_loc_full
     logger.info("Non-local ladder-DGA routine finished.")
 
-    # only rank 0 reads the DGA self-energy and Green's function after the loop (files, plots, MaxEnt, pp bubble)
-    giwk_dga = (
-        GreensFunction.get_g_full(sigma_dga, config.sys.mu, ek, config.sys.beta, config.sys.correlated_orbitals)
-        if comm.rank == 0
-        else None
+    # only rank 0 reads the DGA self-energy and Green's function after the loop (files, plots, MaxEnt, pp bubble);
+    # every rank inverts its share of the momenta for it
+    giwk_dga = GreensFunction.get_g_full_on_root(
+        comm, sigma_dga, config.sys.mu, ek, config.sys.beta, config.sys.correlated_orbitals
     )
 
     if config.ana_cont.do_spectrum_dga:
@@ -976,8 +984,8 @@ def autodetect_memory_settings(comm: MPI.Comm) -> memory_estimator.ChunkBudgets:
                 f"{NODE_MEMORY_FRACTION:.0%} of that node's available memory. Use more nodes, fewer ranks per node, a "
                 f"smaller frequency box or k-grid."
             )
-    # The local Schwinger-Dyson step runs serially on rank 0 before the loop and has no memory switch either;
-    # its single-rank peak is checked so an oversized multi-band box fails fast, not minutes into the run.
+    # The local Schwinger-Dyson step runs on rank 0 before the loop, its slices served by every rank, and has no
+    # memory switch either; its peak is checked so an oversized multi-band box fails fast, not minutes into the run.
     if "local" in peaks:
         if not fits_everywhere("local", budgets):
             raise MemoryError(

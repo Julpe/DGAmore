@@ -5,6 +5,7 @@
 #           Eliashberg Equation Solver for Strongly Correlated Electron Systems
 
 import itertools as it
+import sys
 from unittest.mock import MagicMock
 
 import h5py
@@ -13,9 +14,11 @@ import pytest
 
 import dgamore.config as config
 import dgamore.symmetrize as sym
+from dgamore import dmft_interface, mpi_utils
 from dgamore.dmft_interface import TriqsInterface, W2dynInterface, replace_non_finite
 from dgamore.matsubara_frequencies import MFHelper
 from dgamore.n_point_base import SpinChannel
+from tests.conftest import run_parallel, traced_peak
 
 BETA, NB, NIV = 10.0, 2, 60
 NIW_G2, NIV_G2 = 2, 3
@@ -114,6 +117,43 @@ def test_get_g2iw_keeps_nu_on_the_first_and_nu_prime_on_the_second_axis(w2dyn, c
 
     assert g2.channel == channel and g2.mat.shape == expected.shape
     assert np.allclose(g2.mat, expected, atol=1e-6)
+
+
+def test_get_g2iw_hands_out_the_bosonic_frequencies_in_small_ranges_to_at_most_g2_readers_ranks(w2dyn, monkeypatch):
+    """The bosonic frequencies go to the slice map in ranges of G2_JOB_FREQUENCIES, capped at G2_READERS ranks."""
+    jobs, caps = [], []
+    map_slices = mpi_utils.map_slices
+    monkeypatch.setattr(dmft_interface, "G2_JOB_FREQUENCIES", 2)
+    monkeypatch.setattr(
+        mpi_utils,
+        "map_slices",
+        lambda fn, args, ranks=None: caps.append(ranks) or map_slices(fn, [jobs.append(a) or a for a in args]),
+    )
+    W2dynInterface().get_g2iw(SpinChannel.MAGN)
+    assert [list(job[-1]) for job in jobs] == [[0, 1], [2, 3], [4]] and {job[1] for job in jobs} == {"/ineq-001/magn"}
+    assert caps == [dmft_interface.G2_READERS]
+
+
+@pytest.mark.parametrize("size", [2, 3])
+def test_get_g2iw_on_serving_ranks_gives_the_bits_of_the_read_on_one_rank(w2dyn, size):
+    """Spread over the ranks one bosonic frequency each, the read G2 is the one a single rank reads."""
+
+    def fn(comm, rank):
+        if rank:
+            return mpi_utils.serve_slices(comm)
+        with mpi_utils.served_slices(comm):
+            return W2dynInterface().get_g2iw(SpinChannel.DENS)
+
+    assert np.array_equal(run_parallel(size, fn)[1][0].mat, W2dynInterface().get_g2iw(SpinChannel.DENS).mat)
+
+
+def test_get_g2iw_holds_the_vertex_once_in_its_storage_precision(w2dyn, tmp_path, monkeypatch):
+    """The read fills the stored array directly: its peak is the vertex and one job's frequencies, no second copy."""
+    monkeypatch.setattr(sys.modules[__name__], "NIW_G2", 20)
+    monkeypatch.setattr(sys.modules[__name__], "NIV_G2", 15)
+    _write_w2dyn_files(tmp_path)
+    g2, peak = traced_peak(lambda: W2dynInterface().get_g2iw(SpinChannel.DENS))
+    assert peak < 1.5 * g2.mat.nbytes
 
 
 def test_get_g2iw_refuses_a_pairing_channel(w2dyn):
