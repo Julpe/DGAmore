@@ -1001,7 +1001,7 @@ def build_rspace_giwk_window(
 
     :param giwk: The momentum-dependent :class:`GreensFunction` (cut to the self-energy box unless ``niv_window`` is
         given).
-    :param node_comm: The node-local communicator.
+    :param node_comm: The node-local communicator, or ``None`` for a private array.
     :param niv_window: Number of positive fermionic frequencies of the window, at most ``giwk.niv``, or ``None`` for
         all of them.
     :return: The tuple ``(g_r, win)``; release the window once no rank reads it anymore (``win`` is ``None`` on a
@@ -1024,7 +1024,8 @@ def build_rspace_giwk_window(
         transformed = sp.fft.fftn(view, axes=(1, 2, 3), overwrite_x=True)
         if not np.shares_memory(transformed, view):
             view[...] = transformed
-    node_comm.Barrier()
+    if win is not None:
+        node_comm.Barrier()
     return g_r, win
 
 
@@ -1144,17 +1145,30 @@ class ColumnSdeStream:
         if self._node is not None:
             self._node.Barrier()
 
-    def _transform(self, out_buf: np.ndarray) -> None:
+    def _transform(self, out_buf: np.ndarray, box: tuple[slice, slice] | None = None) -> None:
         r"""
         Fourier transforms the node-shared full-BZ columns over the momentum axes in the order z, y, x, in place: a rank
         working alone in one call, the ranks of a node in two passes (z and y over slabs of x planes, then x over slabs
-        of y planes), each rank its share of the planes and of the trailing components, every line on its own.
+        of y planes), each rank its share of the planes and of the trailing components, every line on its own. A rank
+        working alone on columns that are zero outside a box of x planes and y rows transforms only the z lines of the
+        box and the y lines of its x planes, since every other line of these two passes is zero and stays zero.
 
         :param out_buf: The columns ``[n_R, ...]`` in the momentum order of the grid; transformed in place.
+        :param box: The slices of the x and of the y axis outside which the columns are zero (see
+            :meth:`~dgamore.brillouin_zone.KGrid.irreducible_box`); ``None`` for columns filled everywhere. Read by
+            a rank working alone only.
         :return: None.
         """
         nk = config.lattice.k_grid.nk
         grid = out_buf.reshape(*nk, -1)
+        if self._node is None and box is not None:
+            # one contiguous block per call, so that every pass runs in place
+            planes = [(2, grid[ix : ix + 1, box[1]]) for ix in range(*box[0].indices(nk[0]))]
+            for axis, part in planes + [(1, grid[box[0]]), (0, grid)]:
+                transformed = sp.fft.fft(part, axis=axis, overwrite_x=True)
+                if not np.shares_memory(transformed, part):
+                    part[...] = transformed
+            return
         if self._node is None:
             transformed = sp.fft.fftn(grid, axes=(2, 1, 0), overwrite_x=True)
             if not np.shares_memory(transformed, grid):
@@ -1212,6 +1226,7 @@ class ColumnSdeStream:
         # the unfold of an auto grid rotates the orbitals and needs every component of a column
         scattered = symmetric and self._actions is not None
         layouts = [self._last_pair_layout(kernel) if scattered or not k_grid.is_auto else None for kernel in kernels]
+        box = k_grid.irreducible_box() if scattered else None
         shapes = [(nb,) * 4 if layout is None else (len(layout[1][0]), 1, 1, 1) for layout in layouts]
         blocks, bounds, n_b = self._blocks, self._bounds, len(self._blocks)
         in_group = np.array([w0 <= ws[0] < w1 for _, ws in blocks])
@@ -1313,7 +1328,7 @@ class ColumnSdeStream:
                             else:
                                 cols.map_to_full_bz(k_grid, out=out_buf, rows=mine_rows)
                             self._barrier()
-                            self._transform(out_buf)
+                            self._transform(out_buf, box)
                             for j, (t, w) in enumerate(chunk):
                                 v, negative = t // n_b, blocks[t % n_b][0]
                                 k_mat = out_buf[mine_rows, ..., j]

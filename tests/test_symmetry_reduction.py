@@ -80,6 +80,44 @@ def test_solve_u_for_op_returns_simple_unitary_for_matching_hamiltonians():
     assert np.allclose(np.einsum("ij,...jk,lk->...il", u, h, u.conj()), h, atol=1e-12)
 
 
+@pytest.mark.parametrize("nk", [(3, 4, 5), (12, 11, 10)])
+@pytest.mark.parametrize("off_by", [0.0, 0.5e-8, 3e-8, 1e-3])
+def test_similarity_holds_on_grid_judges_as_allclose_of_the_transformed_field(nk, off_by):
+    """The grid-wide check gives the verdict of np.allclose on U H U^dagger, wherever one entry is off."""
+    rng = np.random.default_rng(3)
+    h = rng.standard_normal(nk + (3, 3)) + 1j * rng.standard_normal(nk + (3, 3))
+    u = np.linalg.qr(rng.standard_normal((3, 3)) + 1j * rng.standard_normal((3, 3)))[0]
+    reference = np.einsum("ij,...jk,lk->...il", u, h, u.conj())
+    for point in [(0, 0, 0), (nk[0] - 1, nk[1] - 1, nk[2] - 1), (1, 2, 3)]:
+        hg = reference.copy()
+        hg[point + (2, 1)] += off_by
+        assert sr._similarity_holds_on_grid(u, h, hg, 1e-8) is bool(np.allclose(hg, reference, atol=1e-8))
+
+
+def test_similarity_holds_on_grid_judges_a_sample_of_momenta_and_then_block_by_block(monkeypatch):
+    """A relation that fails everywhere costs a sample of the momenta, one that holds the sample and every block."""
+    rng = np.random.default_rng(4)
+    h = rng.standard_normal((20, 20, 21, 2, 2)) + 0j
+    rows = []
+    allclose = np.allclose
+    monkeypatch.setattr(sr.np, "allclose", lambda a, b, **kw: rows.append(len(a)) or allclose(a, b, **kw))
+    assert not sr._similarity_holds_on_grid(np.eye(2), h, h + 1.0, 1e-8)
+    assert sr._similarity_holds_on_grid(np.eye(2), h, h.copy(), 1e-8)
+    sample, block = len(range(0, 8400, sr.GRID_CHECK_STRIDE)), sr.GRID_CHECK_BLOCK
+    assert sample < 8400 // 50 and rows == [sample] + [sample, block, block, 8400 - 2 * block]
+
+
+def test_canonicalize_sign_gauge_takes_the_overall_sign_flip_without_a_grid_check(monkeypatch):
+    """-U transforms the field exactly as U does, so the overall sign flip is scored without a pass over the grid."""
+    rng = np.random.default_rng(5)
+    h = rng.standard_normal((3, 3, 3, 2, 2)) + 1j * rng.standard_normal((3, 3, 3, 2, 2))
+    h = h + h.conj().swapaxes(-1, -2)
+    check = MagicMock(return_value=True)
+    monkeypatch.setattr(sr, "_similarity_holds_on_grid", check)
+    assert np.array_equal(sr._canonicalize_sign_gauge(-np.eye(2, dtype=complex), h, h, 1e-8), np.eye(2))
+    assert check.call_count == 0
+
+
 def test_solve_u_for_op_returns_none_for_mismatched_eigenvalues():
     """_solve_U_for_op returns None for mismatched eigenvalue spectra."""
     nk = (1, 1, 1)

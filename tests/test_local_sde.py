@@ -10,9 +10,11 @@ import numpy as np
 import pytest
 
 import dgamore.config as config
-from dgamore import local_sde
+from dgamore import local_sde, mpi_utils
 from dgamore.hamiltonian import Hamiltonian
 from dgamore.n_point_base import FrequencyNotation, SpinChannel
+
+from tests.conftest import run_parallel
 
 TEST_DATA = f"{os.path.dirname(os.path.abspath(__file__))}/test_data/local_sde"
 
@@ -231,6 +233,21 @@ def test_create_full_vertex_from_gamma_matches_dense_padded_solve(o, full_niw, n
     assert np.array_equal(gamma_r.mat, gamma_before)
     # the bubble's summed shell relies on these rows being bit-identical
     assert out.first_frequency_is_constant_outside(niv_core)
+
+
+@pytest.mark.parametrize("niv_core, niv_full", [(6, 12), (8, 8)])
+def test_create_full_vertex_from_gamma_on_serving_ranks_gives_the_bits_of_one_rank(niv_core, niv_full):
+    """With and without a shell, the full vertex solved one bosonic slice per rank is the one of a single rank."""
+    gamma_r, gchi0, u_loc = _full_vertex_inputs(2, 4, niv_core, niv_full, 3.0, True)
+
+    def fn(comm, rank):
+        if rank:
+            return mpi_utils.serve_slices(comm)
+        with mpi_utils.served_slices(comm):
+            return local_sde.create_full_vertex_from_gamma(gamma_r, gchi0, u_loc)
+
+    alone = local_sde.create_full_vertex_from_gamma(gamma_r, gchi0, u_loc)
+    assert np.array_equal(run_parallel(3, fn)[1][0].mat, alone.mat)
 
 
 def test_create_full_vertex_from_gamma_rejects_a_full_box_narrower_than_the_core_box():

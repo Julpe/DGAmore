@@ -15,10 +15,14 @@ from scipy.integrate import IntegrationWarning
 
 from dgamore import brillouin_zone as bz
 from dgamore import config
+from dgamore import mpi_utils
 from dgamore.matsubara_frequencies import MFHelper
 from dgamore.self_energy import SelfEnergy
 from dgamore.config import sys
+from tests.conftest import FAKE_MPI
 from tests.conftest import patch_mini_pole_with_exact_single_pole_fit
+from tests.conftest import run_parallel
+from tests.conftest import traced_peak
 
 sys.beta = 1.0
 nk = (4, 4, 1)
@@ -280,6 +284,26 @@ def test_interpolate_on_a_subset_of_momenta_gives_exactly_the_rows_of_the_full_i
     rows = np.array([1, 4, 8])
     subset = SelfEnergy(mat[rows], (3, 3, 1), has_compressed_q_dimension=True, calc_smom=False, beta=8.0)
     assert np.array_equal(subset.interpolate(11.0, 12).mat, full.interpolate(11.0, 12).mat[rows])
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7])
+def test_interpolate_with_a_distributor_gathers_the_shares_into_the_interpolation_of_all_rows(size, monkeypatch):
+    """Every rank re-grids its share of the momenta, and rank 0 holds the object the interpolation of all rows gives."""
+    monkeypatch.setattr(mpi_utils, "MPI", FAKE_MPI)
+    rng = np.random.default_rng(5)
+    rows, beta = rng.standard_normal((5, 2, 2, 24)) + 1j * rng.standard_normal((5, 2, 2, 24)), 10.0
+    expected = SelfEnergy(rows, (3, 3, 1), True, True, beta=beta).interpolate(25.0, 30)
+
+    def fn(comm, rank):
+        dist = mpi_utils.MpiDistributor(5, comm)
+        share = SelfEnergy(rows[dist.my_slice], (3, 3, 1), True, True, calc_smom=False, beta=beta)
+        return share.interpolate(25.0, 30, dist=dist)
+
+    result, *others = run_parallel(size, fn)[1]
+    assert others == [None] * (size - 1)
+    assert result.mat.dtype == expected.mat.dtype and np.array_equal(result.mat, expected.mat)
+    assert np.array_equal(result.smom, expected.smom) and result._niv_core == expected._niv_core
+    assert (result.nq, result.has_compressed_q_dimension, result._beta) == ((3, 3, 1), True, 25.0)
 
 
 def test_interpolate_returns_same_values_when_beta_and_grid_are_unchanged():
@@ -762,9 +786,18 @@ def test_handles_edge_case_with_zero_matrix():
 def test_handles_edge_case_with_identical_asymptotic_and_matrix():
     """_estimate_niv_core returns the full core when the asymptote matches the data."""
     self_energy = _se(mat_decompressed, nk=nk, has_compressed_q_dimension=False)
-    self_energy._get_asympt = lambda niv, n_min: _se(self_energy.mat, nk=nk)
+    self_energy._get_asympt = lambda niv, n_min, nq: _se(self_energy.mat, nk=nk)
     niv_core = self_energy._estimate_niv_core()
     assert niv_core == 20
+
+
+def test_estimate_niv_core_holds_the_tail_of_one_momentum_instead_of_the_grid():
+    """The tail has no momentum dependence, so the core estimate builds it once and not on the momentum grid."""
+    grid, nb, niv = (8, 8, 8), 3, 40
+    rng = np.random.default_rng(3)
+    self_energy = _se(rng.standard_normal((*grid, nb, nb, 2 * niv)) + 0j, nk=grid)
+    niv_core, peak = traced_peak(self_energy._estimate_niv_core)
+    assert niv_core >= self_energy._niv_core_min and peak < 0.5 * self_energy.mat.nbytes
 
 
 @pytest.fixture

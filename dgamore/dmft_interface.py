@@ -11,6 +11,7 @@ implements it for w2dynamics HDF5 output (handling multiple inequivalent atoms);
 placeholder. The 2-particle Green's function is expected in the w2dynamics frequency convention.
 """
 
+import itertools as it
 import os
 from abc import ABC
 
@@ -19,9 +20,10 @@ import numpy as np
 
 import dgamore.config as config
 import dgamore.symmetrize as sym
+from dgamore import mpi_utils
 from dgamore.greens_function import GreensFunction
 from dgamore.local_four_point import LocalFourPoint
-from dgamore.n_point_base import SpinChannel
+from dgamore.n_point_base import DTYPE, SpinChannel
 from dgamore.self_energy import SelfEnergy
 
 
@@ -41,6 +43,33 @@ def replace_non_finite(mat: np.ndarray, name: str, ineq: int) -> None:
     if count:
         mat[bad] = 0
         config.logger.warning(f"{count} non-finite entries (NaN or inf) of {name} for atom {ineq} set to 0.")
+
+
+# ranks that read one 2-particle file side by side; a parallel file system slows down under more (measured)
+G2_READERS = 8
+# bosonic frequencies a job reads with one opening of the file
+G2_JOB_FREQUENCIES = 4
+
+
+def _read_g2_frequencies(path: str, group: str, frequencies: range) -> list[list[tuple[int, np.ndarray]]]:
+    r"""
+    Reads every orbital component of some bosonic frequencies from a w2dynamics 2-particle file, which it opens for
+    itself: any rank can run it.
+
+    :param path: The path of the 2-particle file.
+    :param group: The group of the spin channel within the file.
+    :param frequencies: The indices of the bosonic frequencies.
+    :return: For every frequency, the component index and the :math:`[\nu, \nu']` block, in the storage precision,
+        of every component.
+    """
+    with h5py.File(path, "r") as file:
+        return [
+            [
+                (int(index), component["value"][()].astype(DTYPE))
+                for index, component in file[f"{group}/{wn:05}"].items()
+            ]
+            for wn in frequencies
+        ]
 
 
 class DMFTInterface(ABC):
@@ -365,6 +394,9 @@ class W2dynInterface(DMFTInterface):
         Reads the two-particle Green's function from the w2dynamics 2-particle file, assembling the orbital/frequency
         array from the per-bosonic-frequency, per-orbital-component groups. Every stored block is
         :math:`G^{(2);\omega\nu\nu'}_{1234}` with :math:`\nu` on its first and :math:`\nu'` on its second axis.
+        The bosonic frequencies go through :func:`~dgamore.mpi_utils.map_slices` in ranges of
+        :data:`G2_JOB_FREQUENCIES`, so within a :func:`~dgamore.mpi_utils.served_slices` block up to
+        :data:`G2_READERS` ranks read side by side.
 
         :param channel: The spin channel of the two-particle quantity (density or magnetic).
         :param ineq: The index of the inequivalent atom (for multi-site DMFT).
@@ -386,12 +418,15 @@ class W2dynInterface(DMFTInterface):
         )  # extract niv from the size of the array
 
         n_bands = self.get_nd(ineq)
-        g2 = np.zeros((n_bands,) * 4 + (niw_full,) + 2 * (niv_full,), dtype=np.complex128)
-        for wn in range(niw_full):
-            wn_group_string = f"{channel_group_string}/{wn:05}"
-            for ind in self.file_2p[wn_group_string].keys():
-                bands = sym.index2component_band(n_bands, 4, int(ind))
-                g2[bands[0], bands[1], bands[2], bands[3], wn, ...] = self.file_2p[f"{wn_group_string}/{ind}/value"][()]
+        g2 = np.zeros((n_bands,) * 4 + (niw_full,) + 2 * (niv_full,), dtype=DTYPE)
+        # a few bosonic frequencies per job: serving ranks read them side by side
+        ranges = (range(wn, min(wn + G2_JOB_FREQUENCIES, niw_full)) for wn in range(0, niw_full, G2_JOB_FREQUENCIES))
+        jobs = ((self.file_2p.filename, channel_group_string, frequencies) for frequencies in ranges)
+        read = it.chain.from_iterable(mpi_utils.map_slices(_read_g2_frequencies, jobs, ranks=G2_READERS))
+        for wn, components in enumerate(read):
+            for index, block in components:
+                bands = sym.index2component_band(n_bands, 4, index)
+                g2[bands[0], bands[1], bands[2], bands[3], wn, ...] = block
 
         return LocalFourPoint(g2, channel)
 

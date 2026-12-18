@@ -792,11 +792,51 @@ def _three_leg_vertex_in_place(gchi_q_r_sum: FourPoint, gchi0_q_inv: FourPoint, 
     return gchi_q_r_sum
 
 
+def _point_group_generators(maps: np.ndarray, us: np.ndarray) -> list[int]:
+    r"""
+    Returns the indices of a few elements of a point group whose products give every element: the elements are taken
+    in their order, and one joins the generators when the products of the earlier ones do not reach it. The product
+    of two elements is found by its unitary, up to the sign that drops out of a rotation, and by its map on a sample
+    of the momenta; every element but the identity comes back where these do not tell the elements apart.
+
+    :param maps: The maps of the elements ``[n_g, nk_tot]``, the identity first.
+    :param us: The orbital unitaries of the elements ``[n_g, nb, nb]``.
+    :return: The indices of the generators, ascending, without the identity.
+    """
+    sample = np.linspace(0, maps.shape[1] - 1, min(maps.shape[1], 64)).astype(int)
+
+    def key(idx: np.ndarray, u: np.ndarray) -> bytes:
+        u = np.round(u, 6)
+        return idx.tobytes() + (u * np.sign(u.ravel()[np.flatnonzero(u)[0]]) + 0.0).tobytes()
+
+    index = {key(maps[g, sample], us[g]): g for g in range(len(maps))}
+    every = list(range(1, len(maps)))
+    if len(index) < len(maps):
+        return every
+    generators, reached = [], {0}
+    for g in every:
+        if g in reached:
+            continue
+        generators.append(g)
+        frontier = list(reached)
+        while frontier:
+            h = frontier.pop()
+            for s in generators:
+                product = index.get(key(maps[s][maps[h, sample]], us[s] @ us[h]))
+                if product is None:
+                    return every
+                if product not in reached:
+                    reached.add(product)
+                    frontier.append(product)
+    return generators
+
+
 def _has_point_group_covariance(mat: np.ndarray, comm: MPI.Comm | None = None, bound: float | None = None) -> bool:
     r"""
     Returns whether a momentum-resolved orbital matrix (a dispersion, Green's function or self-energy) obeys the grid's
-    point group, :math:`G^{(g\mathbf{k},\nu)} = U_g G^{(\mathbf{k},\nu)} U_g^\dagger` for every element, to ``bound``
-    relative to its largest entry; False on a grid whose contraction does not average its results over a group (see
+    point group, :math:`G^{(g\mathbf{k},\nu)} = U_g G^{(\mathbf{k},\nu)} U_g^\dagger`, to ``bound`` relative to its
+    largest entry on the group's generators (see :func:`_point_group_generators`), whose products give every element;
+    False on a grid whose contraction does not average its results over a group (see
     :class:`~dgamore.sde_kernels.ColumnSdeStream`). A momentum-local matrix (a single momentum) obeys it when every
     rotation leaves it unchanged. Collective over ``comm``: every rank checks its share of the momenta in blocks of rows
     against the rows of their images, so no copy of its share is held, and all ranks return the same answer.
@@ -806,7 +846,7 @@ def _has_point_group_covariance(mat: np.ndarray, comm: MPI.Comm | None = None, b
     :param comm: The MPI communicator, or ``None`` for a single rank.
     :param bound: The relative bound; ``None`` takes ``1e-6`` for single and ``1e-12`` for double precision, above
         the rounding of the storage and of the rotations, which are known to about ``1e-14``.
-    :return: Whether the matrix obeys every element on every momentum and frequency.
+    :return: Whether the matrix obeys every generator on every momentum and frequency.
     """
     actions = config.lattice.k_grid.auto_point_group()
     if actions is None:
@@ -815,7 +855,8 @@ def _has_point_group_covariance(mat: np.ndarray, comm: MPI.Comm | None = None, b
     mat = np.reshape(mat, (-1, nb, nb, mat.shape[-1]), copy=False)
     if bound is None:
         bound = 1e-6 if mat.dtype == np.complex64 else 1e-12
-    maps, us = actions[0][1:], actions[1][1:].astype(mat.real.dtype)
+    generators = _point_group_generators(*actions)
+    maps, us = actions[0][generators], actions[1][generators].astype(mat.real.dtype)
     size, rank = (comm.size, comm.rank) if comm is not None else (1, 0)
     first, last = rank * len(mat) // size, (rank + 1) * len(mat) // size
     diff = scale = 0.0
@@ -1810,12 +1851,13 @@ def calculate_sigma_proposal(
 def interpolate_sigma(sigma: SelfEnergy, beta_target: float, niv_target: int, comm: MPI.Comm) -> SelfEnergy | None:
     r"""
     Re-grids the self-energy to ``beta_target``. The plain interpolation (:meth:`SelfEnergy.interpolate`) runs on the
-    irreducible Brillouin zone on rank 0 alone; at the momenta flagged by :meth:`SelfEnergy.pole_fit_mask` the target
-    frequencies below the innermost source frequency are replaced by the MiniPole extrapolation of
-    :meth:`SelfEnergy.pole_extrapolate`, with the fits distributed over the ranks (each rank re-grids only the momenta
-    it fits, which equals the corresponding rows of the whole-zone interpolation) and rejected fits keeping the plain
-    values. The result is unfolded to the full Brillouin zone with :meth:`SelfEnergy.map_to_full_bz`, orbital
-    rotations included, on rank 0 only (the only consumer); every other rank returns ``None``. Collective over
+    irreducible Brillouin zone, every rank re-gridding its share of the momenta; at the momenta flagged by
+    :meth:`SelfEnergy.pole_fit_mask` the target frequencies below the innermost source frequency are replaced by the
+    MiniPole extrapolation of :meth:`SelfEnergy.pole_extrapolate`, with the fits distributed over the ranks (each rank
+    re-grids only the momenta it fits, which equals the corresponding rows of the whole-zone interpolation) and
+    rejected fits keeping the plain values. Every momentum is re-gridded on its own, so the result has the bits of
+    the interpolation on one rank. It is unfolded to the full Brillouin zone with :meth:`SelfEnergy.map_to_full_bz`,
+    orbital rotations included, on rank 0 only (the only consumer); every other rank returns ``None``. Collective over
     ``comm``.
 
     :param sigma: The momentum-dependent :class:`SelfEnergy` on the full Brillouin zone.
@@ -1827,13 +1869,12 @@ def interpolate_sigma(sigma: SelfEnergy, beta_target: float, niv_target: int, co
     """
     k_grid = config.lattice.k_grid
     irrq_list = k_grid.get_irrq_list()
-    # only rank 0 re-grids the whole irreducible zone, since only rank 0 unfolds it
-    flagged = None
-    if comm.rank == 0:
-        sigma_irr = sigma.reduce_q(irrq_list)
-        flagged = np.flatnonzero(sigma_irr.pole_fit_mask())
-        interpolated = sigma_irr.interpolate(beta_target, niv_target)
-    flagged = comm.bcast(flagged, root=0)
+    # every rank re-grids its share of the irreducible zone for rank 0, which alone unfolds it
+    dist_irr = MpiDistributor.create_distributor(ntasks=len(irrq_list), comm=comm)
+    share = sigma.reduce_q(irrq_list[dist_irr.my_slice])
+    flagged = np.flatnonzero(dist_irr.allgather(share.pole_fit_mask().astype(np.uint8)))
+    interpolated = share.interpolate(beta_target, niv_target, dist=dist_irr)
+    del share
     if flagged.size > 0:
         dist = MpiDistributor.create_distributor(ntasks=flagged.size, comm=comm)
         # every rank re-grids only the momenta it fits; reduce_q keeps the order of the irreducible list
@@ -2189,7 +2230,8 @@ def calculate_self_energy_q(
 
     Rank 0 writes every iterate to the run's ``Sigma_Iterates`` subfolder and the final one as ``sigma_dga.npy`` right
     after the loop. Without ``save_sigma_iterates`` it keeps only the last ``mixing_history_length + 1`` iterates
-    during the loop and deletes all of them, and the then empty subfolder, once ``sigma_dga.npy`` is written.
+    during the loop; after it the file of the last iterate is moved to ``sigma_dga.npy`` instead of being written a
+    second time, and the other iterates and the then empty subfolder are deleted.
 
     :param comm: The MPI communicator.
     :param u_loc: The bare local interaction :math:`U`.
@@ -2701,13 +2743,19 @@ def calculate_self_energy_q(
             saving.result()
     mixing_history = tracker_window = previous_proposal = w_r_full = None  # nothing after the loop reads them
     if comm.rank == 0:
-        # the final sigma is on disk before its iterate goes, so one copy of it always is
-        view.decompress_q_dimension().save(name=output_files.SIGMA_DGA, output_dir=config.output.output_path)
-        logger.info("Saved non-local self-energy as numpy file.")
-        if not config.self_consistency.save_sigma_iterates:
+        if config.self_consistency.save_sigma_iterates:
+            view.decompress_q_dimension().save(name=output_files.SIGMA_DGA, output_dir=config.output.output_path)
+        else:
+            # the last iterate is the final sigma: its file moves, so one copy of it is on disk at any time
+            last = f"{output_files.SIGMA_DGA}_iteration_{current_iter}"
+            os.replace(
+                output_files.npy_path(config.output.sigma_iterates_path, last),
+                output_files.npy_path(config.output.output_path, output_files.SIGMA_DGA),
+            )
             _prune_sigma_iterates(current_iter + 1)
             with suppress(OSError):  # the folder goes once it holds nothing else
                 os.rmdir(config.output.sigma_iterates_path)
+        logger.info("Saved non-local self-energy as numpy file.")
     if tracker is not None and comm.rank == 0:
         tracker.release_after_loop()
 

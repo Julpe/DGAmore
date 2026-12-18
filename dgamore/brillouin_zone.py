@@ -637,6 +637,19 @@ class KGrid:
             cached = self._auto_point_groups[real_space] = (self._auto_group, (maps, us) if several else None)
         return cached[1]
 
+    def irreducible_box(self) -> tuple[slice, slice]:
+        r"""
+        Returns the smallest box of x planes and y rows of the grid that holds every irreducible momentum. An array
+        that is zero on every other momentum is zero outside it, and the irreducible rows of an array lie inside it.
+
+        :return: The slices of the x and of the y axis.
+        """
+        filled = np.zeros(self.nk_tot, dtype=bool)
+        filled[self.irrk_ind] = True
+        filled = filled.reshape(self.nk)
+        xs, ys = np.flatnonzero(filled.any(axis=(1, 2))), np.flatnonzero(filled.any(axis=(0, 2)))
+        return slice(int(xs[0]), int(xs[-1]) + 1), slice(int(ys[0]), int(ys[-1]) + 1)
+
     @property
     def is_auto(self) -> bool:
         """

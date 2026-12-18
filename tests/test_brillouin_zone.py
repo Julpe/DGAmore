@@ -921,6 +921,18 @@ def test_auto_point_group_exists_for_real_rotations_of_several_orbitals_only(pha
     assert bz.KGrid(nk, symmetries=bz.two_dimensional_square_symmetries()).auto_point_group() is None
 
 
+@pytest.mark.parametrize("symmetries", [bz.two_dimensional_square_symmetries(), []])
+def test_irreducible_box_is_the_smallest_box_of_x_planes_and_y_rows_that_holds_every_irreducible_momentum(symmetries):
+    """Every irreducible momentum lies inside the box, each of its four edges holds one; no symmetry fills the grid."""
+    grid = bz.KGrid((6, 6, 4), symmetries=symmetries)
+    filled = np.zeros(grid.nk_tot, dtype=bool)
+    filled[grid.irrk_ind] = True
+    filled = filled.reshape(grid.nk)
+    x, y = grid.irreducible_box()
+    assert filled[x, y].sum() == grid.nk_irr and ((x.stop - x.start) * (y.stop - y.start) == 36) == (not symmetries)
+    assert all(filled[edge].any() for edge in (x.start, x.stop - 1, (slice(None), y.start), (slice(None), y.stop - 1)))
+
+
 def test_auto_point_group_holds_rotations_that_permute_and_flip_the_orbitals_exactly(monkeypatch):
     """Discovered unitaries within rounding of signed permutations come back as those; other rotations are kept."""
     import dgamore.symmetry_reduction as sr

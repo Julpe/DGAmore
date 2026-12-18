@@ -210,6 +210,32 @@ def _cluster_eigvals(d, tol):
     return clusters
 
 
+# a grid-wide check judges every GRID_CHECK_STRIDE-th momentum first, then blocks whose temporaries stay in the cache
+GRID_CHECK_STRIDE = 61
+GRID_CHECK_BLOCK = 4096
+
+
+def _similarity_holds_on_grid(U, Hk_eff, Hg, atol):
+    r"""
+    Returns whether :math:`H_g(\mathbf{k}) = U H(\mathbf{k}) U^\dagger` holds at every momentum, with the verdict
+    of ``np.allclose(Hg, U Hk_eff U^dagger, atol=atol)``. The transform is one matrix product of the field, flattened
+    over its orbital pair, with :math:`U \otimes U^*`. Every :data:`GRID_CHECK_STRIDE`-th momentum is judged
+    first, then the grid in blocks of :data:`GRID_CHECK_BLOCK` momenta; the first part that fails ends the check.
+
+    :param U: The orbital matrix of shape ``(norb, norb)``.
+    :param Hk_eff: The (effective) source Hamiltonian field of shape ``(nx, ny, nz, norb, norb)``.
+    :param Hg: The target Hamiltonian field of the same shape.
+    :param atol: Absolute tolerance of the comparison.
+    :return: Whether the relation holds.
+    """
+    norb = U.shape[0]
+    pair = np.kron(U, U.conj()).T
+    source, target = Hk_eff.reshape(-1, norb * norb), Hg.reshape(-1, norb * norb)
+    parts = [slice(None, None, GRID_CHECK_STRIDE)]
+    parts += [slice(start, start + GRID_CHECK_BLOCK) for start in range(0, len(source), GRID_CHECK_BLOCK)]
+    return all(np.allclose(target[part], source[part] @ pair, atol=atol) for part in parts)
+
+
 def _canonicalize_sign_gauge(U, Hk_eff, Hg, atol):
     """
     Apply a left sign-diagonal `D` (entries +/-1) to `U` to produce `D U` with as few
@@ -252,24 +278,23 @@ def _canonicalize_sign_gauge(U, Hk_eff, Hg, atol):
             if mags[j] > 1e-12 and out[i, j].real < 0:
                 out[i] = -out[i]
         # Verify the result still solves (only the global-sign case is guaranteed safe).
-        rhs = np.einsum("ij,...jk,lk->...il", out, Hk_eff, out.conj())
-        if np.allclose(Hg, rhs, atol=atol):
+        if _similarity_holds_on_grid(out, Hk_eff, Hg, atol):
             return out
         return U
 
     # Since U already solves the relation, (D U) Hk_eff (D U)^dag = D (U Hk_eff U^dag) D = D Hg D, so a sign-diagonal
     # D is valid iff D Hg D == Hg, i.e. signs[a]*signs[b] == 1 wherever Hg is nonzero. This cheap pattern check
-    # pre-filters the 2^norb masks so the confirming full-grid einsum runs only for the few D in Hg's centralizer.
+    # pre-filters the 2^norb masks so the confirming full-grid check runs only for the few D in Hg's centralizer.
     hg_nonzero = np.abs(Hg).max(axis=(0, 1, 2)) > atol  # [norb, norb] nonzero orbital pattern
     best_U = U
     best_score = (int((U.real < -0.5).sum()), 0)  # (neg_count, dist_from_identity)
     for mask in range(1, 1 << norb):
         signs = np.array([(1 if not (mask >> i) & 1 else -1) for i in range(norb)], dtype=complex)
         if np.any(((signs[:, None] * signs[None, :]).real < 0) & hg_nonzero):
-            continue  # D Hg D != Hg -> D not in the centralizer, skip without the full-grid einsum
+            continue  # D Hg D != Hg -> D not in the centralizer, skip without the full-grid check
         U_try = (signs[:, None]) * U
-        rhs = np.einsum("ij,...jk,lk->...il", U_try, Hk_eff, U_try.conj())
-        if not np.allclose(Hg, rhs, atol=atol):
+        # -U transforms the field exactly as U does, so the overall sign flip needs no check
+        if mask != (1 << norb) - 1 and not _similarity_holds_on_grid(U_try, Hk_eff, Hg, atol):
             continue
         neg_count = int((U_try.real < -0.5).sum())
         dist = int((signs.real < 0).sum())  # number of rows we flipped
@@ -310,8 +335,7 @@ def _solve_U_for_op(Hg, Hk_eff, atol, ev_k=None, ev_g=None):
     # U = [[1]] always works (any U(1) phase satisfies it; pick the canonical one), and avoids np.diff on an empty axis.
     if norb == 1:
         U_simple = np.eye(1, dtype=complex)
-        rhs = np.einsum("ij,...jk,lk->...il", U_simple, Hk_eff, U_simple.conj())
-        if np.allclose(Hg, rhs, atol=atol):
+        if _similarity_holds_on_grid(U_simple, Hk_eff, Hg, atol):
             return U_simple
         return None
 
@@ -329,8 +353,7 @@ def _solve_U_for_op(Hg, Hk_eff, atol, ev_k=None, ev_g=None):
 
         # Always try the simple choice first
         U_simple = W @ V.conj().T
-        rhs = np.einsum("ij,...jk,lk->...il", U_simple, Hk_eff, U_simple.conj())
-        if np.allclose(Hg, rhs, atol=atol):
+        if _similarity_holds_on_grid(U_simple, Hk_eff, Hg, atol):
             return _canonicalize_sign_gauge(U_simple, Hk_eff, Hg, atol)
 
         # Gauge fix (non-degenerate or block-diagonal)
@@ -339,8 +362,7 @@ def _solve_U_for_op(Hg, Hk_eff, atol, ev_k=None, ev_g=None):
         else:
             U_cand = _fix_gauge_degenerate(V, W, clusters, Hk_eff, Hg, atol)
         if U_cand is not None:
-            rhs = np.einsum("ij,...jk,lk->...il", U_cand, Hk_eff, U_cand.conj())
-            if np.allclose(Hg, rhs, atol=atol):
+            if _similarity_holds_on_grid(U_cand, Hk_eff, Hg, atol):
                 return _canonicalize_sign_gauge(U_cand, Hk_eff, Hg, atol)
     return None
 
@@ -389,8 +411,7 @@ def _fix_phases_nondegenerate(V, W, Hk_eff, Hg, k0, atol):
         if not ok:
             continue
         U_try = W @ np.diag(phi) @ V.conj().T
-        rhs = np.einsum("ij,...jk,lk->...il", U_try, Hk_eff, U_try.conj())
-        if np.allclose(Hg, rhs, atol=atol):
+        if _similarity_holds_on_grid(U_try, Hk_eff, Hg, atol):
             return U_try
     return None
 
