@@ -2023,6 +2023,83 @@ def test_invert_on_anti_diagonal_eliminating_the_pairs_without_vertex_matches_th
     assert np.allclose(band.mat, ref_band, atol=atol) and np.allclose(first.mat, ref_first, atol=atol)
 
 
+def _near_singular_eliminated_block(chi0: FourPoint, inactive: np.ndarray, q: int, w: int) -> None:
+    """Shrinks a singular value of slice (q, w)'s eliminated block at one frequency by 1e-6; the slice stays regular."""
+    o, v = chi0.n_bands, chi0.niv
+    active = np.setdiff1d(np.arange(o * o), inactive)
+    block = chi0.mat[q, :, :, :, :, w, v].transpose(0, 1, 3, 2).reshape(o * o, o * o).astype(complex)
+    block[active, inactive] += 20.0
+    block[inactive, active] += 20.0
+    left, s, right = np.linalg.svd(block[np.ix_(inactive, inactive)])
+    block[np.ix_(inactive, inactive)] -= (1 - 1e-6) * s[-1] * np.outer(left[:, -1], right[-1])
+    chi0.mat[q, :, :, :, :, w, v] = block.reshape(o, o, o, o).transpose(0, 1, 3, 2)
+
+
+@pytest.mark.parametrize("assembled", [False, True])
+def test_band_solve_with_a_near_singular_eliminated_block_matches_complex128(rng, assembled):
+    """A complex64 slice that is regular while its eliminated block is near-singular gets the complex128 band."""
+    beta = config.sys.beta = 8.0
+    gamma, chi0, u_r, inactive = _kernel_inputs(rng, 4, two_atoms=True)
+    _near_singular_eliminated_block(chi0, inactive, 1, 1)
+    matrix = sde_kernels.create_inverse_auxiliary_chi_r_q(gamma, chi0, u_r)
+    ref_band, ref_first = _band_and_first_sum_reference(matrix, 2, beta)
+    if assembled:
+        band, first = matrix.invert_on_anti_diagonal(2, 0, beta, inactive)
+    else:
+        band, first = chi0.invert_with_local_kernel_on_anti_diagonal(gamma, u_r, 1.0 / beta**2, beta, 2, 0, inactive)
+    assert band.mat.dtype == np.complex64 and inactive.size == 8
+    assert np.allclose(band.mat, ref_band, rtol=0, atol=ten_times_the_floor(ref_band, np.complex64))
+    assert np.allclose(first.mat, ref_first, rtol=0, atol=ten_times_the_floor(ref_first, np.complex64))
+
+
+@pytest.mark.parametrize("assembled", [False, True])
+def test_summed_solve_with_a_near_singular_eliminated_block_matches_complex128(rng, monkeypatch, assembled):
+    """A complex64 slice that is regular while its eliminated block is near-singular gets the complex128 sum."""
+    beta = config.sys.beta = 8.0
+    gamma, chi0, u_r, inactive = _kernel_inputs(rng, 4, two_atoms=True)
+    _near_singular_eliminated_block(chi0, inactive, 1, 1)
+    if assembled:
+        matrix = sde_kernels.create_inverse_auxiliary_chi_r_q(gamma, chi0, u_r)
+        out = matrix.invert_and_sum_over_last_vn_v2(beta, inactive)
+    else:
+        out = chi0.invert_with_local_kernel_and_sum_over_last_vn(gamma, u_r, 1.0 / beta**2, beta, inactive)
+    ref = _complex128_sum_reference(gamma, chi0, u_r, None, beta, monkeypatch)
+    assert out.mat.dtype == np.complex64 and inactive.size == 8
+    assert np.allclose(out.mat, ref, rtol=0, atol=ten_times_the_floor(ref, np.complex64))
+
+
+@pytest.mark.parametrize("mode", ["band", "sum", "rhs", "slice_rhs", "runs"])
+def test_only_a_slice_with_a_near_singular_eliminated_block_is_solved_without_the_elimination(rng, mode):
+    """The slice with the near-singular eliminated block has the bits of the whole-slice solve, the others keep theirs."""
+    beta = config.sys.beta = 8.0
+    gamma, chi0, u_r, inactive = _kernel_inputs(rng, 4, two_atoms=True)
+    b = FourPoint(rng.standard_normal(chi0.current_shape) + 0.5j, SpinChannel.NONE, (3, 1, 1), 1, 1, False, True, True)
+
+    def solve(pairs: np.ndarray | None) -> list[np.ndarray]:
+        """The results of the mode's solve with the orbital pairs ``pairs`` eliminated, slices leading."""
+        kernel = (gamma, u_r, 1.0 / beta**2, beta)
+        if mode == "band":
+            results = chi0.invert_with_local_kernel_on_anti_diagonal(*kernel, 2, 0, pairs)
+        elif mode == "runs":
+            results = [FourPoint(np.empty_like(chi0.mat), SpinChannel.NONE, (3, 1, 1), 1, 1, False, True, True)]
+            runs = [(1, 0, 3), (0, 0, 3), (2, 0, 3)]
+            chi0.invert_with_local_kernel_and_sum_over_last_vn(*kernel, pairs, runs=runs, out=results[0].mat)
+        else:
+            options = {"sum": {}, "rhs": {"rhs": [b]}, "slice_rhs": {"slice_rhs": lambda i, w, total: [total]}}[mode]
+            results = chi0.invert_with_local_kernel_and_sum_over_last_vn(*kernel, pairs, **options)
+            results = [results] if mode == "sum" else [results[0]] + results[1] if mode == "slice_rhs" else results
+        return [np.moveaxis(result.mat, 5, 1) for result in results]
+
+    eliminated = solve(inactive)
+    _near_singular_eliminated_block(chi0, inactive, 1, 1)
+    whole, out = solve(None), solve(inactive)
+    hit = np.zeros((3, 3), dtype=bool)
+    hit[1, 1] = True
+    assert len(out) == {"band": 2, "slice_rhs": 2}.get(mode, 1) and not np.array_equal(out[0][~hit], whole[0][~hit])
+    assert all(np.array_equal(x[hit], ref[hit]) for x, ref in zip(out, whole))
+    assert all(np.array_equal(x[~hit], ref[~hit]) for x, ref in zip(out, eliminated))
+
+
 def test_invert_on_anti_diagonal_takes_no_lu_on_symmetric_and_half_size_ones_on_other_slices(rng, monkeypatch):
     """Symmetric slices need no LU at all; the others factorize only the two halves of the Schur reduction."""
     sizes = []

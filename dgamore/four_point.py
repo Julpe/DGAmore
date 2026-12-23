@@ -148,6 +148,9 @@ _PERMUTED_ROWS_PER_PAIR = 64
 # compound rows per solved orbital pair from which the elimination over pair groups clearly beats the LU of the
 # slice (per slice, one BLAS thread, groups of two pairs: 0.92x at 32 rows, 1.08x at 40, 1.24x at 48, 1.50x at 80)
 _GROUPED_ROWS_PER_PAIR = 48
+# modulus of the elimination's multipliers above which a slice is solved whole (see _amplifies_rounding): the
+# complex64 error of the eliminated inverse grows with their square and reaches the whole-slice floor near 4
+_ELIMINATION_MULTIPLIER_BOUND = 4.0
 
 
 def _refined_solve(
@@ -394,6 +397,21 @@ def _grouped_solve(
     return solve
 
 
+def _amplifies_rounding(*multipliers: np.ndarray) -> bool:
+    r"""
+    Tells whether eliminating the orbital pairs without vertex would amplify the rounding of a slice beyond the
+    floor of a whole-slice solve: whether a multiplier of the elimination, :math:`M_{ii}^{-1} M_{ia}` or
+    :math:`(M_{ai} M_{ii}^{-1})^{T}` at some fermionic frequency, exceeds ``_ELIMINATION_MULTIPLIER_BOUND`` in modulus.
+    Where :math:`M_{ii}` is near-singular although the slice is regular, these multipliers grow like its condition
+    number, the reduced matrix :math:`S = M_{aa} - M_{ai} M_{ii}^{-1} M_{ia}` takes entries that large and the
+    eliminated pairs' blocks of the inverse carry their product, so complex64 loses up to all digits there.
+
+    :param multipliers: The multipliers ``[v, i, a]``, one array per side.
+    :return: Whether any of them exceeds the bound.
+    """
+    return any(np.abs(m).max() > _ELIMINATION_MULTIPLIER_BOUND for m in multipliers)
+
+
 def _split_pairs(o: int, inactive_pairs: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, bool, tuple]:
     """
     Splits the :math:`o^2` orbital pairs of a compound system into the solved ones and the inactive ones, which are
@@ -484,7 +502,10 @@ def _summed_slice_solver(
     side. When no pair is inactive (``inactive_pairs`` empty or None) or every pair is, all pairs are solved and
     ``blocks`` are the slice's own. Otherwise the inactive pairs, which couple only at equal :math:`\nu`, are
     eliminated one fermionic frequency at a time: ``blocks`` then carry the matrix over the active pairs
-    :math:`S = M_{aa} - M_{ai} M_{ii}^{-1} M_{ia}` and the eliminated pairs follow by back-substitution. With
+    :math:`S = M_{aa} - M_{ai} M_{ii}^{-1} M_{ia}` and the eliminated pairs follow by back-substitution. A slice whose
+    multipliers :math:`M_{ii}^{-1} M_{ia}` would amplify its rounding (see :func:`_amplifies_rounding`) is solved
+    whole instead: ``fill(blocks, into)`` writes it over every pair into a new buffer ``into`` with the slice's own
+    frequency-diagonal blocks, and its factorization is taken from the returned decision. With
     right-hand-side arrays ``rhs_mats`` (see :func:`_slice_right_hand_sides`) they replace the frequency-sum
     selector, every member is solved against the slice's one factorization and member ``k`` goes to ``outs[k]``.
     With ``slice_rhs`` each slice is solved for the selector into ``outs[0]`` first; ``slice_rhs(i, w)``, called
@@ -504,14 +525,13 @@ def _summed_slice_solver(
     """
     o, vn, dtype = src.shape[1], src.shape[6], src.dtype
     pairs, inactive, eliminate, index = _split_pairs(o, inactive_pairs)
-    n_p = pairs.size
+    n_p, whole_size = pairs.size, o * o * vn
     buf = np.empty((n_p * vn, n_p * vn), dtype=dtype, order="F")
-    if not eliminate:
-        idx = np.arange(n_p * vn)
-        # every compound column (o4, o3, v') contributes its v' sum to the right-hand side of its pair (o4, o3)
-        selector = np.zeros((n_p * vn, o * o), dtype=dtype)
-        selector[idx, (idx // (o * vn)) * o + (idx // vn) % o] = 1.0
-    else:
+    idx = np.arange(whole_size)
+    # every compound column (o4, o3, v') contributes its v' sum to the right-hand side of its pair (o4, o3)
+    selector = np.zeros((whole_size, o * o), dtype=dtype)
+    selector[idx, (idx // (o * vn)) * o + (idx // vn) % o] = 1.0
+    if eliminate:
         rhs_act = np.zeros((n_p, vn, o * o), dtype=dtype)
         rhs_act[np.arange(n_p), :, pairs] = 1.0
         rhs_ina = np.zeros((vn, inactive.size, o * o), dtype=dtype)
@@ -519,18 +539,19 @@ def _summed_slice_solver(
 
     if slice_rhs is not None:
         for i, w, diag, fill in slices(buf, pairs):
+            whole = not eliminate
             if eliminate:
                 d_ii, d_ia, d_ai, d_aa = _pair_blocks(diag, index)
                 y_a = np.linalg.solve(d_ii, d_ia)
-                symmetric, solve = fill(d_aa - d_ai @ y_a)
-            else:
-                symmetric, solve = fill(_diagonal_blocks(diag))
+                whole = _amplifies_rounding(y_a)
+            into = np.empty((whole_size, whole_size), dtype=dtype, order="F") if whole and eliminate else None
+            symmetric, solve = fill(_diagonal_blocks(diag), into) if whole else fill(d_aa - d_ai @ y_a)
             if solve is None:
-                solve = _factorization(buf, symmetric)
+                solve = _factorization(buf if into is None else into, symmetric)
 
             def solve_into(b: np.ndarray | None, targets: list[np.ndarray]) -> None:
                 """Solves for ``b`` (None: the selector) and writes member ``k`` of the solution to ``targets[k]``."""
-                if not eliminate:
+                if whole:
                     solution = solve(selector if b is None else b)
                 else:
                     if b is None:
@@ -557,18 +578,23 @@ def _summed_slice_solver(
 
     for i, w, diag, fill in slices(buf, pairs):
         b = _slice_right_hand_sides(rhs_mats, i, w, dtype)
-        if not eliminate:
-            symmetric, solve = fill(_diagonal_blocks(diag))
+        whole = not eliminate
+        if eliminate:
+            d_ii, d_ia, d_ai, d_aa = _pair_blocks(diag, index)
+            y_a = np.linalg.solve(d_ii, d_ia)
+            whole = _amplifies_rounding(y_a)
+        if whole:
+            into = np.empty((whole_size, whole_size), dtype=dtype, order="F") if eliminate else None
+            symmetric, solve = fill(_diagonal_blocks(diag), into)
             rhs = selector if b is None else b
-            solution = _factorize_and_solve(buf, rhs, symmetric) if solve is None else solve(rhs)
+            target = buf if into is None else into
+            solution = _factorize_and_solve(target, rhs, symmetric) if solve is None else solve(rhs)
         else:
             if b is None:
                 b_act, b_ina = rhs_act, rhs_ina
             else:
                 rows = b.reshape(o * o, vn, -1)
                 b_act, b_ina = rows[pairs], rows[inactive].transpose(1, 0, 2)
-            d_ii, d_ia, d_ai, d_aa = _pair_blocks(diag, index)
-            y_a = np.linalg.solve(d_ii, d_ia)
             y_r = np.linalg.solve(d_ii, b_ina)
             symmetric, solve = fill(d_aa - d_ai @ y_a)
             rhs = (b_act - (d_ai @ y_r).transpose(1, 0, 2)).reshape(n_p * vn, -1)
@@ -611,7 +637,8 @@ def _assembled_slices(
     :func:`_pair_view`), writes ``blocks`` ``[v, p, p']`` onto its frequency diagonal and returns
     :func:`_is_complex_symmetric` of the buffer and None (no solve of its own, see :func:`_summed_slice_solver`).
     With every pair solved the slice, its own frequency diagonal included, is one strided copy and ``blocks`` are
-    not read.
+    not read. ``fill(blocks, into)`` with a square Fortran-order buffer ``into`` over every orbital pair copies the
+    whole slice there instead, in the same way, and returns :func:`_is_complex_symmetric` of ``into``.
 
     :param mat: The assembled matrix.
     :param buf: The square Fortran-order slice buffer over the solved pairs.
@@ -622,18 +649,18 @@ def _assembled_slices(
     x, y = np.divmod(pairs, o)
     v = np.arange(vn)
     view = _pair_view(buf, pairs.size)
-    # with every pair solved, fview addresses the buffer as [(o1,o2,v), (o4,o3,v')] in the block's own index
-    # order, so the slice is filled by a single strided copy (its own frequency diagonal included)
-    fview = buf.T.reshape(o, o, vn, o, o, vn).transpose(3, 4, 5, 0, 1, 2) if pairs.size == o * o else None
     for i in range(mat.shape[0]):
         for w in range(mat.shape[5]):
             src = mat[i, :, :, :, :, w]  # [o1, o2, o3, o4, v, v']
 
-            def fill(blocks: np.ndarray) -> tuple[bool, None]:
+            def fill(blocks: np.ndarray, into: np.ndarray | None = None) -> tuple[bool, None]:
                 """Copies the slice's solved pair blocks into the buffer, ``blocks`` on the frequency diagonal."""
-                if fview is not None:
-                    np.copyto(fview, src.transpose(0, 1, 4, 3, 2, 5))
-                    return _is_complex_symmetric(buf), None
+                if into is not None or pairs.size == o * o:
+                    target = buf if into is None else into
+                    # [(o1,o2,v), (o4,o3,v')] in the block's own index order: one strided copy, diagonal included
+                    whole = target.T.reshape(o, o, vn, o, o, vn).transpose(3, 4, 5, 0, 1, 2)
+                    np.copyto(whole, src.transpose(0, 1, 4, 3, 2, 5))
+                    return _is_complex_symmetric(target), None
                 for r in range(pairs.size):
                     for c in range(pairs.size):
                         view[r, :, c, :] = src[x[r], y[r], y[c], x[c]]
@@ -670,7 +697,10 @@ def _local_kernel_slices(
     factorization it reads. With ``grouped`` the same holds for the elimination over the pair groups of a slice
     that is not complex-symmetric (see :func:`_grouped_solve`), which takes precedence over the permuted
     factorization. With ``runs`` it walks only the slices of those runs, run by run, and builds the per-frequency
-    buffer once per run; each slice comes out as in the walk over all slices.
+    buffer once per run; each slice comes out as in the walk over all slices. Without ``whole``,
+    ``fill(blocks, into)`` with a square Fortran-order buffer ``into`` over every orbital pair writes the whole slice
+    there instead, :math:`A` on the solved pairs, zero on the others and ``blocks`` over every pair on the frequency
+    diagonal, and returns the symmetry decision the walk over every pair takes for that slice and no solve.
 
     :param diagonal: The frequency-diagonal part :math:`D`.
     :param kernel: The momentum-independent kernel :math:`K` on the fermionic box of ``diagonal``, from
@@ -743,13 +773,23 @@ def _local_kernel_slices(
         np.multiply(np.diagonal(k_w, axis1=4, axis2=5), scale, out=k_diag)
         for i in range(i_start, i_stop):
 
-            def fill(blocks: np.ndarray) -> tuple[bool, Callable[[np.ndarray], np.ndarray] | None]:
+            def fill(
+                blocks: np.ndarray, into: np.ndarray | None = None
+            ) -> tuple[bool, Callable[[np.ndarray], np.ndarray] | None]:
                 """Writes A or A P (lower triangle where symmetric) and the blocks; returns the decision and solve."""
                 symmetric = False
                 if not whole:
                     m_max = np.maximum(a_max, np.abs(blocks).max())
                     bound = tol * m_max
                     symmetric = np.maximum(a_asym, np.abs(blocks - blocks.transpose(0, 2, 1)).max()) <= bound
+                    if into is not None:  # A over every pair, zero on the pairs without vertex, and the blocks
+                        into_view = _pair_view(into, o * o)
+                        into.fill(0)
+                        for r in range(pairs.size):
+                            for c in range(pairs.size):
+                                into_view[pairs[r], :, pairs[c], :] = a_view[r, :, c, :]
+                        into_view[:, v, :, v] = blocks
+                        return symmetric, None
                     if not symmetric and groups is not None:
                         return False, _grouped_solve(buf, a_buf, blocks, groups, m_max)
                     if not symmetric and perm is not None:
@@ -794,8 +834,11 @@ def _solve_on_anti_diagonal(
     ``pairs``; ``fill`` returns whether the filled buffer counts as complex-symmetric, which selects ``?sysv`` for
     the band columns on one side of the anti-diagonal or the Schur reduction onto the box, and no solve of its own
     (no generator here gets an orbital involution). With inactive orbital pairs, ``fill`` receives the
-    frequency-diagonal blocks of the active pairs after their elimination. The slices are built and solved with
-    subnormal numbers flushed to zero (see :func:`_subnormals_flushed`).
+    frequency-diagonal blocks of the active pairs after their elimination, unless the multipliers
+    :math:`M_{ii}^{-1} M_{ia}` or :math:`(M_{ai} M_{ii}^{-1})^{T}` would amplify the slice's rounding (see
+    :func:`_amplifies_rounding`): such a slice is written whole into a new buffer (``fill(blocks, into)``) and its
+    band solved as without inactive pairs. The slices are built and solved with subnormal numbers flushed to zero
+    (see :func:`_subnormals_flushed`).
 
     :param slices: The slice generator, called once with ``(buf, pairs)``.
     :param src: The array the slices are built from, ``[q, o1, o2, o3, o4, w, v, ...]`` (compressed momenta, half
@@ -817,25 +860,27 @@ def _solve_on_anti_diagonal(
     first_sum = np.empty((n_q, o, o, o, o, w_dim, nb2), dtype=dtype)
 
     pairs, inactive, eliminate, index = _split_pairs(o, inactive_pairs)
-    n_p = pairs.size
-    size = n_p * vn
-    buf = np.empty((size, size), dtype=dtype, order="F")
-    # sums over the first frequency per orbital pair, in the positions (pair, v) of the system
-    selector = np.zeros((n_p, vn, o * o), dtype=dtype)
-    selector[np.arange(n_p), :, pairs] = 1.0
-    i_p = (np.arange(n_p)[:, None] * vn + inner).reshape(-1)
-    i_q = (np.arange(n_p)[:, None] * vn + outer).reshape(-1)
+    buf = np.empty((pairs.size * vn,) * 2, dtype=dtype, order="F")
+    # sums over the first frequency per orbital pair, in the positions (pair, v) of the system over every pair
+    selector = np.zeros((o * o, vn, o * o), dtype=dtype)
+    selector[np.arange(o * o), :, np.arange(o * o)] = 1.0
     sysv, sysv_lwork = sp.linalg.get_lapack_funcs(("sysv", "sysv_lwork"), dtype=dtype)
-    lwork = int(sysv_lwork(size, lower=1)[0].real)
+    layouts = {}  # per pair count of a system: its rows on the box and off it, and the ?sysv workspace
+    for n in {pairs.size, o * o}:
+        rows = np.arange(n)[:, None] * vn
+        layouts[n] = (rows + inner).reshape(-1), (rows + outer).reshape(-1), int(sysv_lwork(n * vn, lower=1)[0].real)
 
     if eliminate:
-        ina_sum = np.zeros((vn, inactive.size, o * o), dtype=dtype)
+        act_sum, ina_sum = selector[pairs], np.zeros((vn, inactive.size, o * o), dtype=dtype)
         ina_sum[:, np.arange(inactive.size), inactive] = 1.0
 
     def solve_band(
-        symmetric: bool, w_abs: int, rhs_sum: np.ndarray
+        buf: np.ndarray, symmetric: bool, w_abs: int, rhs_sum: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Returns the band blocks of ``buf^-1`` and ``buf^-T @ rhs_sum`` on the box; ``buf`` is overwritten."""
+        size = buf.shape[0]
+        n_p = size // vn
+        i_p, i_q, lwork = layouts[n_p]
         v2 = np.arange(off + w_abs, off + nb2)
         v1 = vn - 1 + w_abs - v2
         if symmetric:
@@ -871,19 +916,23 @@ def _solve_on_anti_diagonal(
         return blocks, v1, v2, y_box
 
     for i, w, diag, fill in slices(buf, pairs):
-        if not eliminate:
-            symmetric, _ = fill(_diagonal_blocks(diag))
-            blocks, v1, v2, y_box = solve_band(symmetric, w_start + w, selector)
-        else:
+        whole = not eliminate
+        if eliminate:
             d_ii, d_ia, d_ai, d_aa = _pair_blocks(diag, index)
+            d_ii_t = d_ii.transpose(0, 2, 1)
             h_ia = np.linalg.solve(d_ii, d_ia)  # M_ii^-1 M_ia per v
+            g_t = np.linalg.solve(d_ii_t, d_ai.transpose(0, 2, 1))  # (M_ai M_ii^-1)^T per v
+            whole = _amplifies_rounding(h_ia, g_t)
+        if whole:
+            into = np.empty((o * o * vn,) * 2, dtype=dtype, order="F") if eliminate else None
+            symmetric, _ = fill(_diagonal_blocks(diag), into)
+            blocks, v1, v2, y_box = solve_band(buf if into is None else into, symmetric, w_start + w, selector)
+        else:
             symmetric, _ = fill(d_aa - d_ai @ h_ia)
             # the first-frequency sums solve with M^T, whose blocks are M_aa^T, M_ia^T, M_ai^T and M_ii^T
-            d_ii_t = d_ii.transpose(0, 2, 1)
             y_ina = np.linalg.solve(d_ii_t, ina_sum)
-            rhs_sum = selector - (d_ia.transpose(0, 2, 1) @ y_ina).transpose(1, 0, 2)
-            blocks_a, v1, v2, y_act = solve_band(symmetric, w_start + w, rhs_sum)
-            g_t = np.linalg.solve(d_ii_t, d_ai.transpose(0, 2, 1))  # (M_ai M_ii^-1)^T per v
+            rhs_sum = act_sum - (d_ia.transpose(0, 2, 1) @ y_ina).transpose(1, 0, 2)
+            blocks_a, v1, v2, y_act = solve_band(buf, symmetric, w_start + w, rhs_sum)
             g_ai = g_t.transpose(0, 2, 1)
             j = np.arange(v2.size)[:, None, None]
             blocks = np.empty((v2.size, o * o, o * o), dtype=dtype)
@@ -1879,7 +1928,10 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         eliminated one fermionic frequency at a time: the matrix over the other pairs, :math:`S = M_{aa} - M_{ai}
         M_{ii}^{-1} M_{ia}` with the correction on its frequency diagonal, is assembled and factorized as above, and
         the eliminated pairs follow by back-substitution. With half of the pairs eliminated the factorization costs an
-        eighth. With no pair, or every pair, eliminated the full slice is solved as before.
+        eighth. With no pair, or every pair, eliminated the full slice is solved as before, and so is a slice whose
+        block :math:`M_{ii}` is near-singular at some :math:`\nu` while the slice is regular: there the multipliers
+        :math:`M_{ii}^{-1} M_{ia}` exceed ``_ELIMINATION_MULTIPLIER_BOUND`` in modulus, and the elimination would
+        amplify the rounding of complex64 up to the loss of every digit.
 
         With ``rhs`` the same factorization solves the compound system for those right-hand sides instead of the
         :math:`\nu'`-sum selector, :math:`x = M^{-1} b` per slice, without the :math:`1/\beta` of the sum: the
@@ -1955,7 +2007,9 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         transposition maps both entry sets onto themselves, so these are exactly the slice's maxima and the decision
         is the same, NaN and inf included. A symmetric slice copies only the lower triangle, the only part
         ``?sytrf``/``?sytrs`` read. Inactive orbital pairs, on which :math:`K` and :math:`C` vanish, are eliminated as
-        in :meth:`invert_and_sum_over_last_vn_v2`, and both buffers then span only the other pairs. Beyond the result
+        in :meth:`invert_and_sum_over_last_vn_v2`, and both buffers then span only the other pairs; a slice solved
+        whole there is built in a third buffer over every pair, with the decision the walk over every pair takes for
+        it, and factorized as decided (no elimination over pair groups, no permuted factorization). Beyond the result
         the call holds two compound slices.
 
         A complex64 slice of at least ``_GROUPED_ROWS_PER_PAIR`` rows per solved orbital pair that is not
@@ -2102,8 +2156,11 @@ class FourPoint(IAmNonLocal, LocalFourPoint):
         pairs without vertex (``inactive_pairs``, see :meth:`LocalFourPoint.orbital_pairs_without_vertex`) couple only
         at equal :math:`\nu`: they are eliminated one fermionic frequency at a time as in
         :meth:`invert_and_sum_over_last_vn_v2`, the band of the reduced matrix is solved as above, and the blocks of
-        the eliminated pairs follow from the equal-frequency couplings. Subnormal numbers are flushed to zero while
-        the slices are solved, as in :meth:`invert_and_sum_over_last_vn_v2`.
+        the eliminated pairs follow from the equal-frequency couplings. A slice whose multipliers
+        :math:`M_{ii}^{-1} M_{ia}` or :math:`(M_{ai} M_{ii}^{-1})^{T}` exceed ``_ELIMINATION_MULTIPLIER_BOUND`` in
+        modulus, where :math:`M_{ii}` is near-singular although the slice is regular, is solved whole as without
+        inactive pairs: the elimination would amplify its rounding with their product. Subnormal numbers are flushed
+        to zero while the slices are solved, as in :meth:`invert_and_sum_over_last_vn_v2`.
 
         :param niv_band: Number of positive fermionic frequencies of the centered box the band lives on.
         :param w_start: Bosonic index of the object's first frequency (the object holds ``w >= 0``).
